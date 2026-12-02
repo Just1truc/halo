@@ -168,27 +168,15 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-    *,
-    encode_batch: Callable[[list[str]], list[list[int]]] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Batched raw-text map emitting, in order, only the row path's rows that :func:`is_valid_example` keeps, so the
-    split needs no filter pass. An explicit encoder must return untruncated ids without added special tokens, one
-    sequence per input document in order."""
+    split needs no filter pass."""
     eos_id = tokenizer.eos_token_id if append_eos else None
 
     def process_batch(batch: dict[str, Any]) -> dict[str, Any]:
         # A missing text column has the same outcome as a missing field in every row.
-        texts = batch.get(text_field, ())
-        selected = [text for text in texts if isinstance(text, str) and text]
-        encoded = []
-        if selected:
-            encoded = (
-                encode_batch(selected)
-                if encode_batch is not None
-                else tokenizer(selected, add_special_tokens=False, truncation=False, padding=False)["input_ids"]
-            )
-            if len(encoded) != len(selected):
-                raise ValueError("The batch encoder must return one token sequence per input document.")
+        texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
+        encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"] if texts else []
         rows = [_finish_text_ids(ids, max_length, eos_id, truncate) for ids in encoded]
         kept = [row for row in rows if is_valid_example(row)]
         return {key: [row[key] for row in kept] for key in ("input_ids", "attention_mask")}

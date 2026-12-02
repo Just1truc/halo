@@ -250,7 +250,8 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     map_kwargs = {}
     processor = _row_processor(config, tokenizer, eos_token_ids)
-    if config.text_batch_size:
+    batched = config.mode == "text" and config.text_batch_size > 0
+    if batched:
         processor = build_text_batch_processor(
             tokenizer,
             config.max_length,
@@ -276,7 +277,7 @@ def tokenize_dataset(
         ),
         "context": f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
     }
-    if config.text_batch_size:
+    if batched:
         # The batch processor already dropped the rejected rows; a filter pass would re-read every row.
         _verify_kept_rows(len(dataset), len(tokenized), config, split_name, **rejection)
     else:

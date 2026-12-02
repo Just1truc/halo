@@ -2,6 +2,7 @@
 
 import pytest
 from datasets import Dataset
+from tokenizers import normalizers
 
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_batch_processor, build_text_row_processor
@@ -36,20 +37,17 @@ def test_empty_and_missing_column_batches():
     assert processor({"wrong": ["a", "b"]}) == {"input_ids": [], "attention_mask": []}
 
 
-def test_encoder_receives_only_valid_text_and_must_preserve_row_count():
-    seen = []
-
-    def encode(texts):
-        seen.append(texts)
-        return [[7] if text != "b" else [] for text in texts]
-
-    processor = build_text_batch_processor(build_byte_bpe_tokenizer(), 8, append_eos=False, encode_batch=encode)
-    # "b" encodes to no token, so its row is rejected like the row path's empty ids.
-    assert processor({"text": [None, "", "a", "b", "c"]})["input_ids"] == [[7], [7]]
-    assert seen == [["a", "b", "c"]]
-    broken = build_text_batch_processor(build_byte_bpe_tokenizer(), 8, encode_batch=lambda texts: [])
-    with pytest.raises(ValueError, match="one token sequence"):
-        broken({"text": ["a"]})
+def test_text_that_encodes_to_no_token_is_dropped_like_the_row_path():
+    tokenizer = build_byte_bpe_tokenizer()
+    tokenizer.backend_tokenizer.normalizer = normalizers.Replace("a", "")
+    options = {"max_length": 8, "append_eos": False}
+    texts = ["a", "b", "aaa", "ab"]
+    rows = [build_text_row_processor(tokenizer, **options)({"text": text}) for text in texts]
+    assert [is_valid_example(row) for row in rows] == [False, True, False, True]
+    kept = [row for row in rows if is_valid_example(row)]
+    assert build_text_batch_processor(tokenizer, **options)({"text": texts}) == {
+        key: [row[key] for row in kept] for key in _COLUMNS
+    }
 
 
 @pytest.mark.parametrize("num_proc", [1, 2])
@@ -67,15 +65,16 @@ def test_offline_bake_matches_row_path(tmp_path, monkeypatch, num_proc, pack_seq
         "num_proc": num_proc,
         "pack_sequences": pack_sequences,
     }
-    reference = tokenize_dataset(source, tokenizer, PreprocessingConfig(**options))
+    reference = tokenize_dataset(source, tokenizer, PreprocessingConfig(**options, text_batch_size=0))
     assert len(reference) == 2 * (len(TEXT_CASES) - 1)
 
     def no_filter_pass(*args, **kwargs):
         raise AssertionError("the batched text path must not run a filter pass")
 
     monkeypatch.setattr(tokenization, "coordinated_filter", no_filter_pass)
-    for batch_size in (1, 3, 32):
-        result = tokenize_dataset(source, tokenizer, PreprocessingConfig(**options, text_batch_size=batch_size))
+    # The default bakes through the batched path.
+    for override in ({}, {"text_batch_size": 1}, {"text_batch_size": 3}, {"text_batch_size": 32}):
+        result = tokenize_dataset(source, tokenizer, PreprocessingConfig(**options, **override))
         assert result.to_dict() == reference.to_dict()
         assert result.features == reference.features
 
@@ -98,6 +97,11 @@ def test_batched_split_that_keeps_no_row_is_refused(tmp_path, monkeypatch, num_p
 def test_refuse_unused_or_invalid_batch_size(options):
     with pytest.raises(ValueError, match="text_batch_size"):
         PreprocessingConfig(model_name_or_path="synthetic", **options)
+
+
+@pytest.mark.parametrize("options", [{}, {"is_vlm": True}, {"mode": "text", "is_vlm": True}])
+def test_default_batch_size_is_accepted_where_it_is_unused(options):
+    PreprocessingConfig(model_name_or_path="synthetic", **options)
 
 
 if __name__ == "__main__":

@@ -125,8 +125,8 @@ class PreprocessingConfig:
         default=True, metadata={"help": "(mode=text) End each document with EOS, keeping its boundary when packed."}
     )
     text_batch_size: int = field(
-        default=0,
-        metadata={"help": "(mode=text) Documents per tokenizer call; 0 keeps the per-row path."},
+        default=256,
+        metadata={"help": "(mode=text) Documents per tokenizer call; 0 encodes one document per call."},
     )
     train_on_completions_only: bool = field(
         default=False,
@@ -185,7 +185,7 @@ class PreprocessingConfig:
     def __post_init__(self) -> None:
         if self.text_batch_size < 0:
             raise ValueError("text_batch_size must be nonnegative (0 selects per-row encoding).")
-        if self.text_batch_size and self.is_vlm:
+        if self.is_vlm and self.text_batch_size != PreprocessingConfig.text_batch_size:
             raise ValueError("text_batch_size is not supported for VLM preprocessing.")
         modes, strategies = get_args(_PreprocessingMode), get_args(_PackingStrategy)
         if self.mode not in modes:
