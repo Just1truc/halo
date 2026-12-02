@@ -38,6 +38,9 @@ class _WordTokenizer:
         return self.vocab_size
 
     def __call__(self, text, add_special_tokens=True, truncation=False, padding=False, max_length=None, **kwargs):
+        if isinstance(text, list):
+            rows = [self(item, truncation=truncation, max_length=max_length) for item in text]
+            return {key: [row[key] for row in rows] for key in ("input_ids", "attention_mask")}
         ids = [2 + (i % 97) for i, _ in enumerate(text.split())]
         if truncation and max_length is not None:
             ids = ids[:max_length]
@@ -162,11 +165,14 @@ def test_map_and_filter_survives_all_rejected_writer_batch():
         assert any(row["attention_mask"])
 
 
-def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
-    """The same writer-batch shape through the preprocessing text path, where build_text_row_processor rejects empty
-    documents."""
+@pytest.mark.parametrize("text_batch_size", [0, 256])
+def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch(text_batch_size):
+    """The same writer-batch shape through the preprocessing text path, per row (rejection rows the filter drops) and
+    batched (rows the map leaves out)."""
     dataset = Dataset.from_dict({"text": [""] * _NUM_REJECTED + ["a few real words here"] * _NUM_VALID})
-    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2)
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2, text_batch_size=text_batch_size
+    )
 
     tokenized = tokenize_dataset(dataset, _WordTokenizer(), config)
 
@@ -175,10 +181,13 @@ def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
         assert row["input_ids"] and all(row["attention_mask"])
 
 
-def test_tokenize_dataset_all_rejected_still_fails_loud():
+@pytest.mark.parametrize("text_batch_size", [0, 256])
+def test_tokenize_dataset_all_rejected_still_fails_loud(text_batch_size):
     """A split whose every row is rejected raises and does not train on nothing."""
     dataset = Dataset.from_dict({"text": ["", "", ""]})
-    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    config = PreprocessingConfig(
+        model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1, text_batch_size=text_batch_size
+    )
     with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
         tokenize_dataset(dataset, _WordTokenizer(), config)
 
