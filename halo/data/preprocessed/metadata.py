@@ -49,6 +49,7 @@ _KNOB_MODES = {
     ),
     "text_field": "text",
     "append_eos": "text",
+    "text_batch_size": "text",
 }
 
 # Fields the render-knob check skips (a new one is compared): checked on their own, text-only, baked or layout-only.
@@ -59,6 +60,7 @@ _UNCOMPARED_FIELDS = frozenset(
         "mode",
         "text_field",
         "append_eos",
+        "text_batch_size",
         "train_on_completions_only",
         "pack_sequences",
         "packing_strategy",
@@ -122,6 +124,10 @@ class PreprocessingConfig:
     append_eos: bool = field(
         default=True, metadata={"help": "(mode=text) End each document with EOS, keeping its boundary when packed."}
     )
+    text_batch_size: int = field(
+        default=0,
+        metadata={"help": "(mode=text) Documents per tokenizer call; 0 keeps the per-row path."},
+    )
     train_on_completions_only: bool = field(
         default=False,
         metadata={
@@ -177,6 +183,10 @@ class PreprocessingConfig:
     max_pixels: int | None = field(default=None, metadata={"help": "(is_vlm) Maximum pixels per image."})
 
     def __post_init__(self) -> None:
+        if self.text_batch_size < 0:
+            raise ValueError("text_batch_size must be nonnegative (0 selects per-row encoding).")
+        if self.text_batch_size and self.is_vlm:
+            raise ValueError("text_batch_size is not supported for VLM preprocessing.")
         modes, strategies = get_args(_PreprocessingMode), get_args(_PackingStrategy)
         if self.mode not in modes:
             raise ValueError(f"Invalid preprocessing mode '{self.mode}'. Expected one of {list(modes)}.")
