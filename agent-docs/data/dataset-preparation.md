@@ -84,6 +84,47 @@ and last 64 rows raises when every label is `-100`.
 
 `--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
 
+For raw text, `--text_batch_size 256` sends up to 256 valid documents to the tokenizer per map call.
+The default `0` keeps per-row encoding. Both paths apply the same EOS budget, truncation and rejection
+rule; batching changes neither packing boundaries nor training labels. The batched map leaves rejected
+rows out itself, so the split takes no second filter pass, which re-read every row as Python lists and
+cost about a sixth of the tokenization time at 16 workers. Tune the batch size together
+with `--num_proc`: each process holds its own batch. Chat and VLM bakes refuse this option.
+
+The experimental `CudaByteBPEEncoder` in `halo/model_loading/byte_bpe.py` keeps normalization and
+pre-tokenization on CPU and runs BPE merges through `halo/kernels/byte_bpe.py`. It accepts a restricted
+byte-level BPE tokenizer with no normalizer or NFC, a final ByteLevel pre-tokenizer without prefix
+spaces, and literal added tokens. Unsupported settings and pieces over 4096 bytes raise. All kernel
+widths compile at encoder construction. This encoder is available to the custom benchmark below;
+the offline preparation CLI does not select it. CUDA correctness and throughput remain unverified.
+
+Run the custom comparison inside the Halo image, with both checkouts and inputs mounted. The dataset
+must be a local FineWeb split saved with `save_to_disk`, or one Parquet file; the tokenizer must be a
+local snapshot. This is a raw-text map/filter benchmark, not a full offline bake or a reference-kit
+result. It requires no download or installation:
+
+```bash
+python scripts/benchmarks/benchmark_text_tokenization.py \
+  --base-tree /scratch/halo-base --candidate-tree /workspace \
+  --dataset /scratch/fineweb/train --tokenizer /scratch/qwen-tokenizer \
+  --output /scratch/tokenization-comparison --include-cuda
+```
+
+The runner measures the base row path, candidate row path, batched CPU path and optional GPU path
+three times each in shuffled order. It retains every timing and log, hashes every output row in order,
+and refuses a successful result if any token stream differs. CPU splitting, transfers, reconstruction,
+Arrow writes and rejection filtering are inside the pipeline timer. Encoder construction is reported
+separately, and whole-worker and whole-job timings retain startup and compilation costs. The GPU path
+uses one process; every arm has the same CPU affinity limit. Set `--rows` to a count the input actually
+contains. Outputs must be outside both checkouts, and a failed run keeps its logs.
+
+Before measuring, run the focused correctness checks inside the image:
+
+```bash
+pytest -m cpu tests/cpu/conventions tests/cpu/data tests/cpu/model_loading
+torchrun --nproc_per_node=1 tests/gpu/kernels/test_byte_bpe.py
+```
+
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
 That is `PADDED_SPAN_POLICY` (no end-of-sequence fallback), and `PACKED_SPAN_POLICY` under `--pack_sequences`, where a turn with no terminator anywhere, and no other role's turn after it, ends at the sequence end. Preprocessed and runtime training therefore see identical loss masks, image tokens included (masked after the span refill on both paths).
@@ -188,6 +229,7 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--num_shards` | `1` | `1` writes an unsharded dataset that trains at any data-parallel size. Above `1` see [Sharded loading](#sharded-loading) |
 | `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
 | `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust bulk encoder (see above) |
+| `--text_batch_size` | `0` | Raw-text documents per tokenizer call; `0` keeps per-row encoding. Refused in chat or VLM mode. |
 | `--test_size` | `None` | Test split fraction (e.g. `0.01`), cut from `train` at a fixed seed; the split's index files go to `HF_DATASETS_CACHE`, so a read-only input works. Refused when the input already carries a `test`/`validation` split — point `--input` at the train split alone. Without it (and without a `test` or `validation` split in the input) the output is train-only: an unsharded one trains with the first 100 train rows warned in as a placeholder test split, and `--num_shards` above `1` is refused before tokenization, since training rejects a sharded dataset with no test split |
 | `--pad_token` / `--eos_token` / `--bos_token` | `None` | Override pad / EOS / BOS token. Recorded in `metadata.json` and re-checked at training time |
 | `--chat_template` | `None` | Override chat template (Jinja2 string, or a path to a `.jinja`/`.jinja2`/`.j2` file), applied whatever template the tokenizer ships. The resolved text is recorded and re-checked; training applies it over a shipped template only with `force_chat_template: true` |

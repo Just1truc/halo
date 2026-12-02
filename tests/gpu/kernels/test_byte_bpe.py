@@ -4,6 +4,7 @@ import random
 
 from tokenizers import normalizers
 
+from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_text_batch_processor, build_text_row_processor
 from halo.model_loading.byte_bpe import CudaByteBPEEncoder
 from tests.common.byte_bpe import TEXT_CASES, build_byte_bpe_tokenizer
@@ -29,9 +30,9 @@ def main(ctx):
             batched = build_text_batch_processor(tokenizer, **options, encode_batch=encoder)
             row = build_text_row_processor(tokenizer, **options)
             batch = {"text": [None, "", *texts[:10]]}
-            expected = [row({"text": text}) for text in batch["text"]]
+            expected = [item for item in (row({"text": text}) for text in batch["text"]) if is_valid_example(item)]
             checks[f"rows_eos_{append_eos}_truncate_{truncate}"] = batched(batch) == {
-                key: [item[key] for item in expected] for key in expected[0]
+                key: [item[key] for item in expected] for key in ("input_ids", "attention_mask")
             }
     try:
         encoder(["a" * 4097])

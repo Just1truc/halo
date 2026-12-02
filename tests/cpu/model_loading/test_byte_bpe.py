@@ -54,3 +54,7 @@ def test_refuse_unsupported_normalization_prefix_space_and_slow_tokenizer():
         ByteBPEPlan(tokenizer)
     with pytest.raises(ValueError, match="fast tokenizer"):
         ByteBPEPlan(object())
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
