@@ -98,11 +98,12 @@ def _intra_kernel(
 
 @triton.jit
 def _off_kernel(
-    Cp, STp, ACp, Hp, YDp, Dp, OUTp,
+    Cp, STp, ACp, Hp, YDp, Dp, OUTp, Qp,
     L: tl.constexpr, N: tl.constexpr, H: tl.constexpr, G: tl.constexpr,
     HPG: tl.constexpr, P: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
 ):
-    """The off-diagonal output ``y_off = exp(AC)·(C·startᵀ)`` and ``out = y_off + y_diag + D·hidden``."""
+    """The off-diagonal output ``y_off = exp(AC)·(C·startᵀ)`` and ``out = y_off + y_diag + D·hidden``; ``Q`` (the
+    pre-``exp`` ``C·start``) is saved for the adjoint."""
     bc = tl.program_id(0)
     h = tl.program_id(1)
     g = h // HPG
@@ -117,6 +118,7 @@ def _off_kernel(
             Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
             Sk = tl.load(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
             yo += tl.dot(Ck, tl.trans(Sk), input_precision=PREC)
+        tl.store(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :], yo)
         yo = yo * libdevice.exp(acu)[:, None]
         sd = li[:, None] * (H * P) + op[None, :]
         yd = tl.load(YDp + bc * (L * H * P) + h * P + sd)
@@ -194,11 +196,12 @@ def _bwd_intra_kernel(
 
 @triton.jit
 def _bwd_off_kernel(
-    Cp, ACp, STp, DYp, DCp, DACp, DSTp,
+    Qp, Cp, ACp, STp, DYp, DCp, DACp, DSTp,
     L: tl.constexpr, N: tl.constexpr, H: tl.constexpr, G: tl.constexpr,
     HPG: tl.constexpr, P: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr,
 ):
-    """Adjoint of the off-diagonal: ``dC += exp(AC)·dy·startᵀ``, ``dstart = exp(AC)·dyᵀ·C``, ``dAC += dy⊙yo``."""
+    """Adjoint of the off-diagonal: ``dC += exp(AC)·dy·startᵀ``, ``dstart = exp(AC)·dyᵀ·C``, ``dAC += dy⊙yo``; the
+    ``C·start`` resolves from the forward's saved ``Q``."""
     bc = tl.program_id(0)
     h = tl.program_id(1)
     g = h // HPG
@@ -209,12 +212,7 @@ def _bwd_off_kernel(
         li = l0 + tl.arange(0, BM)
         e = libdevice.exp(tl.load(ACp + bc * (H * L) + h * L + li))
         dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
-        Q = tl.zeros((BM, P), dtype=tl.float32)
-        for k0 in range(0, N, BK):
-            ki = k0 + tl.arange(0, BK)
-            Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
-            Sk = tl.load(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
-            Q += tl.dot(Ck, tl.trans(Sk), input_precision=PREC)
+        Q = tl.load(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
         yo = Q * e[:, None]
         tl.atomic_add(DACp + bc * (H * L) + h * L + li, tl.sum(dy_l * yo, axis=1))
         dCblk = tl.zeros((BM, N), dtype=tl.float32)
@@ -358,17 +356,18 @@ def mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=
     _state_kernel[(b * H, (P // bp) * (N // bn))](ST, TOT, states, Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn,
                                                   num_warps=_WARPS)
     OUT = torch.empty_like(X)
-    _off_kernel[(b * Cs, H)](Cm, states, AC, Hd, YD, D, OUT, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
+    Qs = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=X.device)
+    _off_kernel[(b * Cs, H)](Cm, states, AC, Hd, YD, D, OUT, Qs, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                              BM=_BM_FWD_OFF, BK=_BK_FWD, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
     out = OUT.reshape(b, -1, H, P)
     if return_g:
-        return out, Gs
+        return out, Gs, Qs
     if return_state:
         return out, ST, states
     return out
 
 
-def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs):
+def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Qs):
     """The fused scan adjoint; returns the gradients of the differentiable inputs."""
     b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, True, (0.0, float("inf")))
@@ -392,7 +391,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs):
     dTOT = torch.zeros((b, Cs, H), dtype=torch.float32, device=dev)
     dstart = torch.empty_like(ST)
 
-    _bwd_off_kernel[(b * Cs, H)](Cm, AC, start, DY, dC, dAC, dstart, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
+    _bwd_off_kernel[(b * Cs, H)](Qs, Cm, AC, start, DY, dC, dAC, dstart, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                                  BM=_BM_OFF, BK=_BK_STATE, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
     dst = torch.zeros_like(ST)
     _bwd_statepass_kernel[(b * H, (P // bp) * (N // bn))](dstart, ST, start, TOT, dst, dTOT,
@@ -424,15 +423,15 @@ class MambaChunkScan(Function):
     @staticmethod
     def forward(ctx, hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
         ctx.chunk_size = chunk_size
-        out, Gs = mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
-        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs)
+        out, Gs, Qs = mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
+        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs, Qs)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, dt, A, B, C, D, dt_bias, Gs = ctx.saved_tensors
+        hidden, dt, A, B, C, D, dt_bias, Gs, Qs = ctx.saved_tensors
         d_hidden, d_dt, d_A, d_B, d_C, d_D, d_dt_bias = mamba_scan_backward(
-            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs)
+            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs, Qs)
         return d_hidden, d_dt, d_A, d_B, d_C, None, d_D, d_dt_bias, None, None
 
 
