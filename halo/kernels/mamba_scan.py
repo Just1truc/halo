@@ -15,6 +15,8 @@ from halo.env import env_flag
 
 # Three-pass TF32 (near-fp32 accuracy on tensor cores); the elementwise bodies stay fp32.
 PRECISION = "tf32x3"
+# The backward's accumulations are order-independent, so their `atomic_add`s take relaxed ordering (the default
+# `acq_rel` emits a fence per atomic on the hot triangular reductions, ~1.7x the diagonal kernel for no gain).
 _WARPS = 4
 _STAGES = 1
 # Tile shapes. The diagonal backward keeps small blocks for registers; the state pass streams [P, N] tiles.
@@ -180,18 +182,18 @@ def _bwd_intra_kernel(
             Xs = tl.load(Xp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :])
             dMsub = tl.dot(dy_l, tl.trans(Xs), input_precision=PREC)
             dXs = tl.dot(tl.trans(Msub), dy_l, input_precision=PREC)
-            tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXs)
+            tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXs, sem="relaxed")
             dGsub = dMsub * Lsub
             Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
             dC_l += tl.dot(dGsub, Bs, input_precision=PREC)
             Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :])
             dBblk = tl.dot(tl.trans(dGsub), Cl, input_precision=PREC)
-            tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBblk)
+            tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBblk, sem="relaxed")
             dMM = dMsub * Msub
             dA_l += tl.sum(dMM, axis=1)
-            tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dMM, axis=0))
-        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC_l)
-        tl.atomic_add(DACp + bc * (H * L) + h * L + li, dA_l)
+            tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dMM, axis=0), sem="relaxed")
+        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC_l, sem="relaxed")
+        tl.atomic_add(DACp + bc * (H * L) + h * L + li, dA_l, sem="relaxed")
 
 
 @triton.jit
@@ -214,14 +216,14 @@ def _bwd_off_kernel(
         dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
         Q = tl.load(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
         yo = Q * e[:, None]
-        tl.atomic_add(DACp + bc * (H * L) + h * L + li, tl.sum(dy_l * yo, axis=1))
+        tl.atomic_add(DACp + bc * (H * L) + h * L + li, tl.sum(dy_l * yo, axis=1), sem="relaxed")
         dCblk = tl.zeros((BM, N), dtype=tl.float32)
         for k0 in range(0, P, BK):
             ki = k0 + tl.arange(0, BK)
             DYk = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + ki[None, :])
             Sk = tl.load(STp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
             dCblk += tl.dot(DYk * e[:, None], Sk, input_precision=PREC)
-        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dCblk)
+        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dCblk, sem="relaxed")
         for k0 in range(0, BM, BK):
             lk = l0 + k0 + tl.arange(0, BK)
             ek = libdevice.exp(tl.load(ACp + bc * (H * L) + h * L + lk))
@@ -262,11 +264,11 @@ def _bwd_state_kernel(
             Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :])
             Dk = tl.load(DSTp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
             dXb += tl.dot(Bk * dec[:, None], tl.trans(Dk), input_precision=PREC)
-        tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXb)
-        tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBd * dec[:, None])
-        tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dBd * Bb * dec[:, None], axis=1))
+        tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXb, sem="relaxed")
+        tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBd * dec[:, None], sem="relaxed")
+        tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dBd * Bb * dec[:, None], axis=1), sem="relaxed")
         dTOT += tl.sum(tl.sum(dBd * Bb * dec[:, None], axis=1), axis=0)
-    tl.atomic_add(DTOTp + bc * H + h, dTOT)
+    tl.atomic_add(DTOTp + bc * H + h, dTOT, sem="relaxed")
 
 
 @triton.jit
@@ -294,7 +296,7 @@ def _bwd_statepass_kernel(
         tl.store(DSP + (b * Cs + c - 1) * stride + h * P * N + op[:, None] * N + on[None, :], ds)
         sc = tl.load(STARTP + o)
         sp = tl.load(STP + (b * Cs + c - 1) * stride + h * P * N + op[:, None] * N + on[None, :])
-        tl.atomic_add(DTOTP + (b * Cs + c) * H + h, tl.sum(tl.sum(ds * (sc - sp), axis=1), axis=0))
+        tl.atomic_add(DTOTP + (b * Cs + c) * H + h, tl.sum(tl.sum(ds * (sc - sp), axis=1), axis=0), sem="relaxed")
         carry = libdevice.exp(tl.load(TOTP + (b * Cs + c) * H + h)) * ds
 
 
