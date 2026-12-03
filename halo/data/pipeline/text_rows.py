@@ -1,9 +1,12 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import itertools
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 from transformers.tokenization_utils_base import TruncationStrategy
 from transformers.utils import PaddingStrategy
@@ -20,7 +23,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.rejected_rows import build_rejection_row, is_valid_example
+from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
 _TEXT_RENDER_KNOBS = (
@@ -30,6 +33,9 @@ _TEXT_RENDER_KNOBS = (
     "interleaved_thinking",
     *TEMPLATE_COLUMN_KNOBS,
 )
+
+# The types ``datasets`` gives these columns when a map returns them as lists, so both text paths store one schema.
+_TOKEN_ROWS_SCHEMA = pa.schema([("input_ids", pa.list_(pa.int32())), ("attention_mask", pa.list_(pa.int8()))])
 
 
 def text_render_kwargs(args) -> dict[str, Any]:
@@ -154,14 +160,31 @@ def build_chat_row_processor(
     return process_row
 
 
-def _finish_text_ids(ids: list[int], max_length: int, eos_id: int | None, truncate: bool) -> dict[str, Any]:
+def _budgeted_text_ids(ids: list[int], max_length: int, eos_id: int | None, truncate: bool) -> list[int]:
+    """A document's ids within the ``max_length`` budget, the EOS counted in it, then the EOS."""
     if truncate:
         cap = max_length - 1 if eos_id is not None else max_length
         if len(ids) > cap:
             ids = ids[:cap]
     if eos_id is not None:
         ids = ids + [eos_id]
-    return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    return ids
+
+
+def _token_rows_table(rows: list[list[int]]) -> pa.Table:
+    """``rows`` as ``input_ids`` with an all-ones ``attention_mask``, at the Arrow types the writer infers for those
+    columns from lists, built from flat buffers so the writer converts no Python list per row."""
+    lengths = np.fromiter(map(len, rows), np.int32, len(rows))
+    offsets = np.zeros(len(rows) + 1, np.int32)
+    np.cumsum(lengths, out=offsets[1:])
+    total = int(offsets[-1])
+    offsets = pa.array(offsets)
+    ids = pa.array(np.fromiter(itertools.chain.from_iterable(rows), np.int32, total))
+    mask = pa.array(np.ones(total, np.int8))
+    return pa.Table.from_arrays(
+        [pa.ListArray.from_arrays(offsets, ids), pa.ListArray.from_arrays(offsets, mask)],
+        schema=_TOKEN_ROWS_SCHEMA,
+    )
 
 
 def _uses_stock_fast_encode(tokenizer: Any) -> bool:
@@ -200,18 +223,18 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Batched raw-text map emitting, in order, only the row path's rows that :func:`is_valid_example` keeps, so the
-    split needs no filter pass."""
+) -> Callable[[dict[str, Any]], pa.Table]:
+    """Batched raw-text map emitting, in order, as one Arrow table, only the row path's rows that
+    :func:`~halo.data.pipeline.rejected_rows.is_valid_example` keeps (on these all-ones rows, the non-empty ones), so
+    the split needs no filter pass."""
     eos_id = tokenizer.eos_token_id if append_eos else None
 
-    def process_batch(batch: dict[str, Any]) -> dict[str, Any]:
+    def process_batch(batch: dict[str, Any]) -> pa.Table:
         # A missing text column has the same outcome as a missing field in every row.
         texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
         encoded = _encode_documents(tokenizer, texts) if texts else []
-        rows = [_finish_text_ids(ids, max_length, eos_id, truncate) for ids in encoded]
-        kept = [row for row in rows if is_valid_example(row)]
-        return {key: [row[key] for row in kept] for key in ("input_ids", "attention_mask")}
+        rows = (_budgeted_text_ids(ids, max_length, eos_id, truncate) for ids in encoded)
+        return _token_rows_table([ids for ids in rows if ids])
 
     return process_batch
 
@@ -233,6 +256,7 @@ def build_text_row_processor(
         if not isinstance(text, str) or not text:
             return build_rejection_row()
         ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        return _finish_text_ids(ids, max_length, eos_id, truncate)
+        ids = _budgeted_text_ids(ids, max_length, eos_id, truncate)
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
     return process_row

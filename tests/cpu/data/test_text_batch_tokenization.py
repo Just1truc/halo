@@ -28,13 +28,13 @@ def test_batch_matches_rows(append_eos, truncate, max_length, has_eos):
     texts = [*TEXT_CASES, None, 42, ""]
     expected = [row for row in (row_processor({"body": text}) for text in texts) if is_valid_example(row)]
     assert len(expected) == len(TEXT_CASES) - 1
-    assert batch_processor({"body": texts}) == {key: [row[key] for row in expected] for key in _COLUMNS}
+    assert batch_processor({"body": texts}).to_pydict() == {key: [row[key] for row in expected] for key in _COLUMNS}
 
 
 def test_empty_and_missing_column_batches():
     processor = build_text_batch_processor(build_byte_bpe_tokenizer(), 8)
-    assert processor({"text": []}) == {"input_ids": [], "attention_mask": []}
-    assert processor({"wrong": ["a", "b"]}) == {"input_ids": [], "attention_mask": []}
+    assert processor({"text": []}).to_pydict() == {"input_ids": [], "attention_mask": []}
+    assert processor({"wrong": ["a", "b"]}).to_pydict() == {"input_ids": [], "attention_mask": []}
 
 
 def test_text_that_encodes_to_no_token_is_dropped_like_the_row_path():
@@ -45,7 +45,7 @@ def test_text_that_encodes_to_no_token_is_dropped_like_the_row_path():
     rows = [build_text_row_processor(tokenizer, **options)({"text": text}) for text in texts]
     assert [is_valid_example(row) for row in rows] == [False, True, False, True]
     kept = [row for row in rows if is_valid_example(row)]
-    assert build_text_batch_processor(tokenizer, **options)({"text": texts}) == {
+    assert build_text_batch_processor(tokenizer, **options)({"text": texts}).to_pydict() == {
         key: [row[key] for row in kept] for key in _COLUMNS
     }
 
@@ -71,7 +71,7 @@ def test_stock_fast_tokenizer_encodes_through_the_backend_with_the_calls_ids(mon
         raise AssertionError("a stock fast tokenizer must encode through encode_batch_fast")
 
     monkeypatch.setattr(tokenizer, "_encode_plus", refuse_own_call)
-    produced = batch_processor({"text": texts})["input_ids"]
+    produced = batch_processor({"text": texts}).to_pydict()["input_ids"]
     monkeypatch.setattr(tokenizer, "_encode_plus", original_encode)
     expected = _hf_call_ids(tokenizer, texts)
     assert produced == expected
@@ -91,7 +91,7 @@ def test_a_tokenizer_with_its_own_call_keeps_it():
             return {"input_ids": [[len(text)] for text in texts]}
 
     processor = build_text_batch_processor(_OwnCallTokenizer(), 8, append_eos=False)
-    assert processor({"text": ["ab", "", "cde"]})["input_ids"] == [[2], [3]]
+    assert processor({"text": ["ab", "", "cde"]}).to_pydict()["input_ids"] == [[2], [3]]
     assert calls == [(["ab", "cde"], {"add_special_tokens": False, "truncation": False})]
 
 
