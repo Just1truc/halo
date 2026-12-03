@@ -340,7 +340,7 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
 
 def mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=True,
                        dt_limit=(0.0, float("inf")), return_state=False, return_g=False):
-    """The fused scan forward; returns the output, ``(output, G)`` for the adjoint, or ``(output, ST, start)``."""
+    """The fused scan forward; returns the output, ``(output, G, Q, ST, start)`` for the adjoint, or ``(output, ST, start)``."""
     b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     HPG = H // G
@@ -363,28 +363,22 @@ def mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=
                              BM=_BM_FWD_OFF, BK=_BK_FWD, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
     out = OUT.reshape(b, -1, H, P)
     if return_g:
-        return out, Gs, Qs
+        return out, Gs, Qs, ST, states
     if return_state:
         return out, ST, states
     return out
 
 
-def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Qs):
-    """The fused scan adjoint; returns the gradients of the differentiable inputs."""
+def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Qs, ST, start):
+    """The fused scan adjoint; returns the gradients of the differentiable inputs. ``ST``/``start`` are the forward's
+    chunk-end states and running state, so the adjoint never re-materializes them."""
     b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, True, (0.0, float("inf")))
     HPG = H // G
     dev = hidden.device
-    DY = dout.float().reshape(b, Cs, chunk_size, H, P).contiguous()
-
-    ST = torch.empty((b, Cs, H, P, N), dtype=torch.float32, device=dev)
-    _chunkstate_kernel[(b * Cs, H)](Bm, AC, TOT, X, ST, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
-                                    BS=_BS_FWD_STATE, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
-    start = torch.empty_like(ST)
     bp = _BP_STATE if P % _BP_STATE == 0 else P
     bn = _BN_STATE if N % _BN_STATE == 0 else N
-    _state_kernel[(b * H, (P // bp) * (N // bn))](ST, TOT, start, Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn,
-                                                  num_warps=_WARPS)
+    DY = dout.float().reshape(b, Cs, chunk_size, H, P).contiguous()
 
     dX = torch.zeros_like(X)
     dC = torch.zeros((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
@@ -425,15 +419,16 @@ class MambaChunkScan(Function):
     @staticmethod
     def forward(ctx, hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
         ctx.chunk_size = chunk_size
-        out, Gs, Qs = mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
-        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs, Qs)
+        out, Gs, Qs, ST, states = mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus,
+                                                     dt_limit, return_g=True)
+        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs, Qs, ST, states)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, dt, A, B, C, D, dt_bias, Gs, Qs = ctx.saved_tensors
+        hidden, dt, A, B, C, D, dt_bias, Gs, Qs, ST, states = ctx.saved_tensors
         d_hidden, d_dt, d_A, d_B, d_C, d_D, d_dt_bias = mamba_scan_backward(
-            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs, Qs)
+            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs, Qs, ST, states)
         return d_hidden, d_dt, d_A, d_B, d_C, None, d_D, d_dt_bias, None, None
 
 
