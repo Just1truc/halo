@@ -303,6 +303,24 @@ def _bwd_statepass_kernel(
         carry = libdevice.exp(tl.load(TOTP + (b * Cs + c) * H + h)) * ds
 
 
+@triton.jit
+def _tail_kernel(dXp, Hdp, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, P: tl.constexpr, H: tl.constexpr):
+    """The backward tail's ``dX``-consuming part in one pass: ``d_dt`` and ``d_hidden`` share the read of ``dX``."""
+    row = tl.program_id(0)
+    h = row % H
+    up = tl.arange(0, P)
+    base = row * P
+    dx = tl.load(dXp + base + up).to(tl.float32)
+    hd = tl.load(Hdp + base + up).to(tl.float32)
+    dtp = tl.load(DTPp + row).to(tl.float32)
+    a = tl.load(Ap + h).to(tl.float32)
+    adt = tl.load(ADP + row).to(tl.float32)
+    tl.store(DDTp + row, tl.sum(dx * hd, axis=0) + adt * a)
+    d = tl.load(Dp + h).to(tl.float32)
+    dy = tl.load(DYp + base + up).to(tl.float32)
+    tl.store(DHp + base + up, (dx * dtp + d * dy).to(DHp.dtype.element_ty))
+
+
 def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
     """The discretization and the chunk-layout tensors both directions share."""
     b, L, H, P = hidden.shape
@@ -385,14 +403,16 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout):
                                    BM=_BM_BWD, BS=_BS_BWD, BK=_BK_BWD, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
 
     d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
-    d_adt_lh = d_adt.permute(0, 1, 3, 2)
-    d_dt = (dX * Hd).sum(-1) + d_adt_lh * A[None, None, None, :]
+    d_adt_lh = d_adt.permute(0, 1, 3, 2).contiguous()
+    d_dt_lh = torch.empty(b, Cs, chunk_size, H, dtype=torch.float32, device=dev)
+    d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=torch.float32, device=dev)
+    _tail_kernel[(b * Cs * chunk_size * H,)](
+        dX, Hd, dtp.reshape(b, Cs, chunk_size, H).contiguous(), A, DY, D, d_adt_lh, d_dt_lh, d_hidden, P=P, H=H)
+    d_dt = d_dt_lh.reshape(b, -1, H)
     d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
-    d_dt = d_dt.reshape(b, -1, H)
     d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())
-    d_hidden = (dX * dtp.reshape(b, Cs, chunk_size, H)[..., None]).reshape(b, -1, H, P) \
-        + D[None, None, :, None] * dout.reshape(b, -1, H, P)
-    d_D = (dout.reshape(b, -1, H, P) * hidden.float()).sum(dim=(0, 1, 3))
+    d_hidden = d_hidden.reshape(b, -1, H, P)
+    d_D = (DY.reshape(b, -1, H, P) * hidden.float()).sum(dim=(0, 1, 3))
     return d_hidden, d_dtpre.reshape(b, -1, H), d_A, dB.reshape(b, -1, G, N), dC.reshape(b, -1, G, N), d_D, \
         d_dtpre.sum(dim=(0, 1))
 
