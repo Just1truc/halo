@@ -167,6 +167,7 @@ def _bwd_intra_kernel(
         acu_l = tl.load(ACp + bc * (H * L) + h * L + li)
         dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
         dA_l = tl.zeros((BM,), dtype=tl.float32)
+        dC_l = tl.zeros((BM, N), dtype=tl.float32)
         for s0 in range(0, l0 + BM, BS):
             si = s0 + tl.arange(0, BS)
             Gsub = tl.zeros((BM, BS), dtype=tl.float32)
@@ -184,14 +185,14 @@ def _bwd_intra_kernel(
             tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXs)
             dGsub = dMsub * Lsub
             Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
-            dCblk = tl.dot(dGsub, Bs, input_precision=PREC)
-            tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dCblk)
+            dC_l += tl.dot(dGsub, Bs, input_precision=PREC)
             Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :])
             dBblk = tl.dot(tl.trans(dGsub), Cl, input_precision=PREC)
             tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBblk)
             dMM = dMsub * Msub
             dA_l += tl.sum(dMM, axis=1)
             tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dMM, axis=0))
+        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC_l)
         tl.atomic_add(DACp + bc * (H * L) + h * L + li, dA_l)
 
 
