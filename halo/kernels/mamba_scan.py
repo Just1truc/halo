@@ -64,7 +64,7 @@ def _chunkstate_kernel(
 
 @triton.jit
 def _intra_kernel(
-    Bp, Cp, ACp, Xp, YDp,
+    Bp, Cp, ACp, Xp, YDp, Gsp,
     L: tl.constexpr, N: tl.constexpr, H: tl.constexpr, G: tl.constexpr,
     HPG: tl.constexpr, P: tl.constexpr, BM: tl.constexpr, BS: tl.constexpr, BK: tl.constexpr,
     PREC: tl.constexpr,
@@ -87,6 +87,7 @@ def _intra_kernel(
                 Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
                 Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :])
                 Gsub += tl.dot(Ck, tl.trans(Bk), input_precision=PREC)
+            tl.store(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :], Gsub)
             acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
             Lmsub = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
             Msub = Gsub * Lmsub
@@ -151,7 +152,7 @@ def _state_kernel(
 
 @triton.jit
 def _bwd_intra_kernel(
-    Bp, Cp, ACp, Xp, DYp, DCp, DBp, DXp, DACp,
+    Bp, Cp, ACp, Xp, DYp, DCp, DBp, DXp, DACp, Gsp,
     L: tl.constexpr, N: tl.constexpr, H: tl.constexpr, G: tl.constexpr,
     HPG: tl.constexpr, P: tl.constexpr, BM: tl.constexpr, BS: tl.constexpr, BK: tl.constexpr,
     PREC: tl.constexpr,
@@ -170,12 +171,7 @@ def _bwd_intra_kernel(
         dC_l = tl.zeros((BM, N), dtype=tl.float32)
         for s0 in range(0, l0 + BM, BS):
             si = s0 + tl.arange(0, BS)
-            Gsub = tl.zeros((BM, BS), dtype=tl.float32)
-            for k0 in range(0, N, BK):
-                ki = k0 + tl.arange(0, BK)
-                Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
-                Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :])
-                Gsub += tl.dot(Ck, tl.trans(Bk), input_precision=PREC)
+            Gsub = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :])
             acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
             Lsub = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
             Msub = Gsub * Lsub
@@ -343,16 +339,17 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
 
 
 def mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=True,
-                       dt_limit=(0.0, float("inf")), return_state=False):
-    """The fused scan forward; returns the output, or ``(output, ST, start)`` for the adjoint."""
+                       dt_limit=(0.0, float("inf")), return_state=False, return_g=False):
+    """The fused scan forward; returns the output, ``(output, G)`` for the adjoint, or ``(output, ST, start)``."""
     b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     HPG = H // G
     YD = torch.empty_like(X)
+    Gs = torch.empty((b, Cs, G, chunk_size, chunk_size), dtype=torch.float32, device=X.device)
     ST = torch.empty((b, Cs, H, P, N), dtype=torch.float32, device=X.device)
     _chunkstate_kernel[(b * Cs, H)](Bm, AC, TOT, X, ST, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                                     BS=_BS_FWD_STATE, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
-    _intra_kernel[(b * Cs, H)](Bm, Cm, AC, X, YD, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
+    _intra_kernel[(b * Cs, H)](Bm, Cm, AC, X, YD, Gs, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                                BM=_BM_FWD, BS=_BS_FWD, BK=_BK_FWD, PREC=PRECISION,
                                num_warps=_WARPS, num_stages=_STAGES)
     states = torch.empty_like(ST)
@@ -364,12 +361,14 @@ def mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=
     _off_kernel[(b * Cs, H)](Cm, states, AC, Hd, YD, D, OUT, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                              BM=_BM_FWD_OFF, BK=_BK_FWD, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
     out = OUT.reshape(b, -1, H, P)
+    if return_g:
+        return out, Gs
     if return_state:
         return out, ST, states
     return out
 
 
-def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout):
+def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs):
     """The fused scan adjoint; returns the gradients of the differentiable inputs."""
     b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, True, (0.0, float("inf")))
@@ -400,7 +399,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout):
                                                           Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn, num_warps=_WARPS)
     _bwd_state_kernel[(b * Cs, H)](Bm, AC, TOT, X, dst, dX, dB, dAC, dTOT, L=chunk_size, N=N, H=H, G=G, HPG=HPG,
                                    P=P, BS=_BS_STATE, BK=_BK_STATE, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
-    _bwd_intra_kernel[(b * Cs, H)](Bm, Cm, AC, X, DY, dC, dB, dX, dAC, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
+    _bwd_intra_kernel[(b * Cs, H)](Bm, Cm, AC, X, DY, dC, dB, dX, dAC, Gs, L=chunk_size, N=N, H=H, G=G, HPG=HPG, P=P,
                                    BM=_BM_BWD, BS=_BS_BWD, BK=_BK_BWD, PREC=PRECISION, num_warps=_WARPS, num_stages=_STAGES)
 
     d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
@@ -425,14 +424,15 @@ class MambaChunkScan(Function):
     @staticmethod
     def forward(ctx, hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
         ctx.chunk_size = chunk_size
-        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias)
-        return mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
+        out, Gs = mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
+        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, dt, A, B, C, D, dt_bias = ctx.saved_tensors
+        hidden, dt, A, B, C, D, dt_bias, Gs = ctx.saved_tensors
         d_hidden, d_dt, d_A, d_B, d_C, d_D, d_dt_bias = mamba_scan_backward(
-            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output)
+            hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs)
         return d_hidden, d_dt, d_A, d_B, d_C, None, d_D, d_dt_bias, None, None
 
 
