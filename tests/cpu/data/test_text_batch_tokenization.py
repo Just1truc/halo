@@ -50,6 +50,51 @@ def test_text_that_encodes_to_no_token_is_dropped_like_the_row_path():
     }
 
 
+def _hf_call_ids(tokenizer, texts):
+    return tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+
+
+@pytest.mark.parametrize("split_special_tokens", [False, True])
+def test_stock_fast_tokenizer_encodes_through_the_backend_with_the_calls_ids(monkeypatch, split_special_tokens):
+    tokenizer = build_byte_bpe_tokenizer()
+    tokenizer.split_special_tokens = split_special_tokens
+    texts = [text for text in TEXT_CASES if text]
+    # A backend left truncating, padding and at the other special-token setting: the call resets all three.
+    tokenizer.backend_tokenizer.enable_truncation(max_length=2)
+    tokenizer.backend_tokenizer.enable_padding(length=300)
+    tokenizer.backend_tokenizer.encode_special_tokens = not split_special_tokens
+    batch_processor = build_text_batch_processor(tokenizer, 1024, append_eos=False)
+    # The instance's encode refuses, so a regression back onto the tokenizer's own call fails here.
+    original_encode = tokenizer._encode_plus
+
+    def refuse_own_call(*args, **kwargs):
+        raise AssertionError("a stock fast tokenizer must encode through encode_batch_fast")
+
+    monkeypatch.setattr(tokenizer, "_encode_plus", refuse_own_call)
+    produced = batch_processor({"text": texts})["input_ids"]
+    monkeypatch.setattr(tokenizer, "_encode_plus", original_encode)
+    expected = _hf_call_ids(tokenizer, texts)
+    assert produced == expected
+    assert any(len(ids) > 2 for ids in expected)  # untruncated
+    marked = produced[texts.index("<|end|>a<|end|>extra<|end|>")]
+    assert (tokenizer.convert_tokens_to_ids("<|end|>") in marked) is not split_special_tokens
+
+
+def test_a_tokenizer_with_its_own_call_keeps_it():
+    calls = []
+
+    class _OwnCallTokenizer:
+        eos_token_id = 9
+
+        def __call__(self, texts, **kwargs):
+            calls.append((list(texts), kwargs))
+            return {"input_ids": [[len(text)] for text in texts]}
+
+    processor = build_text_batch_processor(_OwnCallTokenizer(), 8, append_eos=False)
+    assert processor({"text": ["ab", "", "cde"]})["input_ids"] == [[2], [3]]
+    assert calls == [(["ab", "cde"], {"add_special_tokens": False, "truncation": False})]
+
+
 @pytest.mark.parametrize("num_proc", [1, 2])
 @pytest.mark.parametrize("pack_sequences", [False, True])
 def test_offline_bake_matches_row_path(tmp_path, monkeypatch, num_proc, pack_sequences):

@@ -4,7 +4,9 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
+from transformers.tokenization_utils_base import TruncationStrategy
+from transformers.utils import PaddingStrategy
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -162,6 +164,36 @@ def _finish_text_ids(ids: list[int], max_length: int, eos_id: int | None, trunca
     return {"input_ids": ids, "attention_mask": [1] * len(ids)}
 
 
+def _uses_stock_fast_encode(tokenizer: Any) -> bool:
+    """A fast tokenizer whose call reaches the backend through transformers' own encode, unchanged by its class."""
+    cls = type(tokenizer)
+    return (
+        isinstance(tokenizer, PreTrainedTokenizerFast)
+        and cls.__call__ is PreTrainedTokenizerBase.__call__
+        and cls._encode_plus is PreTrainedTokenizerFast._encode_plus
+    )
+
+
+def _encode_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
+    """``tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]``. A stock fast tokenizer encodes
+    through its backend's ``encode_batch_fast``, which skips the character offsets nothing here reads, after setting
+    the backend state that call sets; any other tokenizer, the gigatoken proxy included, takes its own call."""
+    if not _uses_stock_fast_encode(tokenizer):
+        return tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    tokenizer.set_truncation_and_padding(
+        padding_strategy=PaddingStrategy.DO_NOT_PAD,
+        truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
+        max_length=None,
+        stride=0,
+        pad_to_multiple_of=None,
+        padding_side=None,
+    )
+    backend = tokenizer.backend_tokenizer
+    if backend.encode_special_tokens != tokenizer.split_special_tokens:
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+    return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -176,7 +208,7 @@ def build_text_batch_processor(
     def process_batch(batch: dict[str, Any]) -> dict[str, Any]:
         # A missing text column has the same outcome as a missing field in every row.
         texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
-        encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"] if texts else []
+        encoded = _encode_documents(tokenizer, texts) if texts else []
         rows = [_finish_text_ids(ids, max_length, eos_id, truncate) for ids in encoded]
         kept = [row for row in rows if is_valid_example(row)]
         return {key: [row[key] for row in kept] for key in ("input_ids", "attention_mask")}
