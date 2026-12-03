@@ -7,6 +7,7 @@ import functools
 import json
 import os
 
+import multiprocess
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -37,6 +38,21 @@ class _CountedState:
     def __reduce__(self):
         _CountedState.pickles += 1
         return _CountedState, (self.scale,)
+
+
+class _BuiltHere:
+    """Stands in for a tokenizer: records the process that built it, so a worker's rows show whether it rebuilt it."""
+
+    def __init__(self):
+        self.pid = os.getpid()
+
+    def __reduce__(self):
+        return _BuiltHere, ()
+
+
+def _builder_and_worker(batch, state):
+    rows = len(batch["x"])
+    return {"builder": [state.pid] * rows, "worker": [os.getpid()] * rows}
 
 
 def _scaled(batch, indices, state):
@@ -90,6 +106,20 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
     assert _CountedState.pickles == 1
+
+
+@pytest.mark.parametrize("start_method", ["fork", "spawn"])
+def test_a_forked_worker_runs_the_parents_callable_and_a_spawned_one_rebuilds_it(monkeypatch, start_method):
+    monkeypatch.setattr(
+        multiprocess.context._default_context, "_actual_context", multiprocess.get_context(start_method)
+    )
+    mapped = coordinated_map(
+        _ROWS, _builder_and_worker, desc="builder", num_proc=2, batched=True, fn_kwargs={"state": _BuiltHere()}
+    )
+    assert os.getpid() not in mapped["worker"]
+    expected = [os.getpid()] * len(_ROWS) if start_method == "fork" else mapped["worker"]
+    assert mapped["builder"] == expected
+    assert not coordination._forked_worker_callables
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():

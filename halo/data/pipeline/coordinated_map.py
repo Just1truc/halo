@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
 
+# The callables of this process's running multi-worker maps, by cache name: a worker forked during one reads its
+# callable from its copy of this table instead of rebuilding it from the pickled bytes.
+_forked_worker_callables: dict[str, Callable] = {}
+
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 
@@ -132,14 +136,17 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
-    return ForkingPickler.loads(payload)
+    """The bare callable a :class:`_PickledOnceCallable` pickled: the parent's own when this worker was forked while
+    it was shared, else rebuilt from ``payload``."""
+    inherited = _forked_worker_callables.get(cache_key)
+    return inherited if inherited is not None else ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
     about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+    the bytes, which hold no helper's source, changes with the cache name, and so a forked worker finds the callable
+    :meth:`shared_with_forked_workers` left it."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
@@ -148,6 +155,17 @@ class _PickledOnceCallable:
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def shared_with_forked_workers(self):
+        """For the block, a worker forked from this process runs this callable from its copy of the parent's memory,
+        so it neither unpickles a captured tokenizer nor holds a private copy of its vocabulary; a spawned worker still
+        rebuilds it from the bytes."""
+        _forked_worker_callables[self._cache_key] = self._fn
+        try:
+            yield
+        finally:
+            _forked_worker_callables.pop(self._cache_key, None)
 
     def __reduce__(self):
         if self._payload is None:
@@ -216,8 +234,10 @@ def _cached_map_or_filter(
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
+    sharing = contextlib.nullcontext()
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        sharing = fn.shared_with_forked_workers()
 
     run_operation = getattr(dataset, operation)
     if operation == "map" and isinstance(dataset, DatasetDict):
@@ -226,13 +246,14 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
-    return coordinated_dataset_operation(
-        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
-        dataset=dataset,
-        operation_name=operation_name,
-        num_proc=num_proc,
-        cache_file_name=cache_file_name,
-    )
+    with sharing:
+        return coordinated_dataset_operation(
+            lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
 
 
 def coordinated_map(
@@ -453,8 +474,10 @@ def coordinated_pack(
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
+    sharing = contextlib.nullcontext()
     if _maps_in_workers(num_proc):
         pack = _PickledOnceCallable(pack, None, cache_file_name)
+        sharing = pack.shared_with_forked_workers()
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
@@ -463,9 +486,14 @@ def coordinated_pack(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
 
-    packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
-    )
+    with sharing:
+        packed = coordinated_dataset_operation(
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
