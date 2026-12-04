@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 # Cuts before every space that follows a non-space character, so each chunk after the first starts with its space.
 _CHUNK_CUT = re.compile(r"(?<=\S)(?= )")
 
+# A space after whitespace, where no cut falls: a text without one cuts before every space but a leading one, as
+# ``str.split(" ")`` does.
+_SPACE_AFTER_WHITESPACE = re.compile(r"\s ")
+
 # Entries a cache holds before it is emptied, about 150 bytes each; a worker's corpus share rarely holds more.
 _CACHE_LIMIT = 1 << 20
 
@@ -245,10 +249,13 @@ class _PieceIds(dict):
     def __init__(self, model: models.BPE):
         super().__init__()
         self._model = model
+        # A model that ignores merges returns a word its vocabulary holds as that one token.
+        self._whole_word = model.token_to_id if model.ignore_merges else None
 
     def __missing__(self, piece: str) -> tuple[int, ...]:
         word = piece.encode("utf-8").decode("latin-1").translate(_BYTE_LEVEL)
-        ids = tuple(token.id for token in self._model.tokenize(word))
+        whole = self._whole_word(word) if self._whole_word is not None else None
+        ids = (whole,) if whole is not None else tuple(token.id for token in self._model.tokenize(word))
         if len(self) >= _CACHE_LIMIT:
             self.clear()
         self[piece] = ids
@@ -256,14 +263,14 @@ class _PieceIds(dict):
 
 
 class _ChunkIds(dict):
-    """A chunk's ids, from the isolated split of the chunk alone; a chunk the split cannot vouch for is never cached,
-    so every text holding it encodes through the backend."""
+    """A chunk's ids, keyed by the chunk less ``prefix``, from the isolated split of the chunk alone; a chunk the
+    split cannot vouch for is never cached, so every text holding it encodes through the backend."""
 
-    def __init__(self, splitter: regex.Pattern, piece_ids: _PieceIds, added_tokens: re.Pattern | None):
+    def __init__(self, splitter: regex.Pattern, piece_ids: _PieceIds, prefix: str):
         super().__init__()
         self._splitter = splitter
         self._piece_ids = piece_ids
-        self._added_tokens = added_tokens
+        self._prefix = prefix
 
     def _pieces(self, chunk: str) -> list[str]:
         """The isolated split: each match and each unmatched run between matches. A chunk that does not open with a
@@ -283,17 +290,20 @@ class _ChunkIds(dict):
             pieces.append(chunk[position:])
         return pieces
 
-    def __missing__(self, chunk: str) -> tuple[int, ...]:
+    def __missing__(self, key: str) -> tuple[int, ...]:
+        chunk = self._prefix + key
         # A character this interpreter's Unicode tables leave unassigned may be classed otherwise by the backend's
-        # regex engine; an added token is cut out of the text before pre-tokenization.
+        # regex engine.
         if not chunk.isascii() and any(unicodedata.category(char) == "Cn" for char in chunk):
             raise _BackendOnly
-        if self._added_tokens is not None and self._added_tokens.search(chunk):
-            raise _BackendOnly
-        ids = tuple(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, self._pieces(chunk))))
+        pieces = self._splitter.findall(chunk)
+        # Matches covering the whole chunk leave no unmatched run, so they are the isolated split.
+        if sum(map(len, pieces)) != len(chunk):
+            pieces = self._pieces(chunk)
+        ids = tuple(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, pieces)))
         if len(self) >= _CACHE_LIMIT:
             self.clear()
-        self[chunk] = ids
+        self[key] = ids
         return ids
 
 
@@ -307,15 +317,30 @@ class ChunkCachedBpe:
             for token in backend.get_added_tokens_decoder().values()
             if not (token.special and backend.encode_special_tokens)
         ]
-        added_tokens = re.compile("|".join(map(re.escape, extracted))) if extracted else None
-        self._chunk_ids = _ChunkIds(regex.compile(pattern), _PieceIds(backend.model), added_tokens).__getitem__
+        # The backend cuts an added token out of a text before pre-tokenization; none holds a space, so none spans a
+        # cut.
+        self._added_tokens = re.compile("|".join(map(re.escape, extracted))) if extracted else None
+        splitter, piece_ids = regex.compile(pattern), _PieceIds(backend.model)
+        self._chunk_ids = _ChunkIds(splitter, piece_ids, "").__getitem__
+        # Chunks after a space, keyed without it, for the texts ``str.split(" ")`` cuts.
+        self._spaced_chunk_ids = _ChunkIds(splitter, piece_ids, " ").__getitem__
 
     def encode(self, texts: list[str]) -> list[list[int]]:
-        chunk_ids, cut, chain = self._chunk_ids, _CHUNK_CUT.split, itertools.chain.from_iterable
+        chunk_ids, spaced_chunk_ids = self._chunk_ids, self._spaced_chunk_ids
+        cut, uncut, chain = _CHUNK_CUT.split, _SPACE_AFTER_WHITESPACE.search, itertools.chain.from_iterable
+        added = self._added_tokens.search if self._added_tokens is not None else None
         encoded, refused = [], []
         for index, text in enumerate(texts):
             try:
-                encoded.append(list(chain(map(chunk_ids, cut(text)))))
+                if added is not None and added(text):
+                    raise _BackendOnly
+                if uncut(text) is None:
+                    first, *rest = text.split(" ")
+                    ids = list(chunk_ids(first))
+                    ids.extend(chain(map(spaced_chunk_ids, rest)))
+                    encoded.append(ids)
+                else:
+                    encoded.append(list(chain(map(chunk_ids, cut(text)))))
             except _BackendOnly:
                 encoded.append(None)
                 refused.append(index)

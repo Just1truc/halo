@@ -27,6 +27,7 @@ _TEXTS = [
     "It's THEY'LL we'VE I'M 12345 1,234.5 a/b//c\n/d ...?! -- x",
     "It's THEY'LL we'VE I'M 12345 1,234.5 a/b//c\n/d ...?! -- x",
     "  two  spaces \t tab\t \n\n  newline \r\n  crlf   end   ",
+    " one leading space, single spaces only, and one trailing ",
     "word\n word\t word\x0b word\x1c word  word　 word ՘ x ab᫏c",
     "中文 字符 é café ǅungla 🚀 🔥x x<|end|> y <|end|>extra z",
 ]
