@@ -1,0 +1,361 @@
+"""Exact raw-text encoding for byte-level BPE tokenizers that caches the ids of each space-led chunk of a text, so a
+corpus's recurring words skip the backend's pre-tokenizer regex. A tokenizer qualifies only where its pre-tokenizer
+provably splits at every chunk cut; the rest, and any text the cache cannot vouch for, encode through the backend."""
+
+import itertools
+import json
+import logging
+import re
+import re._constants as sre_constants
+import re._parser as sre_parser
+import unicodedata
+import weakref
+from typing import Any, NamedTuple
+
+import regex
+from tokenizers import Tokenizer, models
+
+logger = logging.getLogger(__name__)
+
+# Cuts before every space that follows a non-space character, so each chunk after the first starts with its space.
+_CHUNK_CUT = re.compile(r"(?<=\S)(?= )")
+
+# Entries a cache holds before it is emptied, about 150 bytes each; a worker's corpus share rarely holds more.
+_CACHE_LIMIT = 1 << 20
+
+# Every character ``str.isspace`` accepts, which is what ``\s`` and ``\S`` mean to the stdlib ``re`` cutting chunks.
+_WHITESPACE = "".join(c for c in map(chr, range(0x3001)) if c.isspace())
+
+# A whitespace-free ``\p{...}`` class, as the stdlib parser reads the pattern for the cut analysis.
+_PROPERTY_STAND_IN = "\\ue000"
+
+_PROPERTY_CLASS = re.compile(r"\\([pP])\{([^}]*)\}")
+
+# The two characters the cut analysis tells apart: the space it cuts before, and any non-whitespace character.
+_SPACE, _NON_SPACE = "space", "non-space"
+
+_REPEATS = (sre_constants.MAX_REPEAT, sre_constants.MIN_REPEAT, sre_constants.POSSESSIVE_REPEAT)
+
+# Texts each qualifying tokenizer encodes both ways before it is used: scripts, marks, digits, contractions, runs of
+# whitespace and the control characters ``str.isspace`` counts as whitespace.
+_PROBE_TEXTS = (
+    "Hello world, it's 2024! I'M here and THEY'LL see. We've 1234567 items: 12,345.67",
+    "  leading  and   inner   spaces\tand\ttabs \n\n\n  new  lines \r\n end  ",
+    "中文字符 日本語のテキスト 한국어 텍스트 Ελληνικά русский العربية हिन्दी",
+    "e\u0301 cafe\u0301 naïve Å ﬁ ǅ ǈ ʰ 𝐀𝐁 ⅷ ½ ²",
+    "emoji 🚀🔥 x👩‍👩‍👧 /path/to//file\n/next ...?! ¿qué? «quote» — dash",
+    "\x1c\x1d x \x85 y \u00a0 z \u2003 w \u3000 v\x0b\x0c u",
+)
+
+# This process's encoder per tokenizer, with the special-token mode it was built for (``None``: the tokenizer does
+# not qualify).
+_encoders: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+class _BackendOnly(Exception):
+    """A chunk whose ids the cache cannot vouch for: its text encodes through the backend."""
+
+
+class _Reach(NamedTuple):
+    """What a pattern node can match: whether the empty string, which of the two analysed characters can start or end
+    a match, and whether a match can hold a non-whitespace character followed by a space."""
+
+    nullable: bool
+    first: frozenset
+    last: frozenset
+    crosses: bool
+
+
+_EMPTY_REACH = _Reach(True, frozenset(), frozenset(), False)
+
+
+class _UnsupportedPattern(Exception):
+    """A pre-tokenizer pattern the cut analysis cannot prove safe."""
+
+
+def _byte_level_table() -> dict[int, str]:
+    """``str.translate`` table from a latin-1 decoded byte to the character ByteLevel maps that byte to (GPT-2's)."""
+    printable = [*range(ord("!"), ord("~") + 1), *range(ord("¡"), ord("¬") + 1), *range(ord("®"), ord("ÿ") + 1)]
+    shifted = (byte for byte in range(256) if byte not in printable)
+    mapping = {byte: chr(byte) for byte in printable}
+    mapping.update({byte: chr(256 + offset) for offset, byte in enumerate(shifted)})
+    return mapping
+
+
+_BYTE_LEVEL = _byte_level_table()
+
+
+def _symbols(char: str) -> frozenset:
+    if char == " ":
+        return frozenset({_SPACE})
+    return frozenset() if char.isspace() else frozenset({_NON_SPACE})
+
+
+def _range_symbols(low: int, high: int) -> set:
+    found = set()
+    if low <= ord(" ") <= high:
+        found.add(_SPACE)
+    if high > 0x3000 or any(not chr(code).isspace() for code in range(low, high + 1)):
+        found.add(_NON_SPACE)
+    return found
+
+
+def _class_symbols(items: list) -> frozenset:
+    """The analysed characters a ``[...]`` set can match, over-approximated; a negated set is complemented against
+    what its items surely hold."""
+    negated, maybe, surely = False, set(), set()
+    for op, arg in items:
+        if op is sre_constants.NEGATE:
+            negated = True
+        elif op is sre_constants.LITERAL:
+            maybe |= _symbols(chr(arg))
+            surely |= _symbols(chr(arg)) - {_NON_SPACE}
+        elif op is sre_constants.RANGE:
+            maybe |= _range_symbols(*arg)
+            surely |= _range_symbols(*arg) - {_NON_SPACE}
+        elif op is sre_constants.CATEGORY and arg is sre_constants.CATEGORY_SPACE:
+            maybe.add(_SPACE)
+            surely.add(_SPACE)
+        elif op is sre_constants.CATEGORY and arg is sre_constants.CATEGORY_NOT_SPACE:
+            maybe.add(_NON_SPACE)
+            surely.add(_NON_SPACE)
+        elif op is sre_constants.CATEGORY and arg in (sre_constants.CATEGORY_DIGIT, sre_constants.CATEGORY_WORD):
+            maybe.add(_NON_SPACE)
+        else:
+            maybe |= {_SPACE, _NON_SPACE}
+    if not negated:
+        return frozenset(maybe)
+    return frozenset({_SPACE, _NON_SPACE} - surely)
+
+
+def _char_reach(symbols: frozenset) -> _Reach:
+    return _Reach(False, symbols, symbols, False)
+
+
+def _concat(left: _Reach, right: _Reach) -> _Reach:
+    return _Reach(
+        left.nullable and right.nullable,
+        left.first | (right.first if left.nullable else frozenset()),
+        right.last | (left.last if right.nullable else frozenset()),
+        left.crosses or right.crosses or (_NON_SPACE in left.last and _SPACE in right.first),
+    )
+
+
+def _sequence_reach(nodes) -> _Reach:
+    reach = _EMPTY_REACH
+    for op, arg in nodes:
+        reach = _concat(reach, _node_reach(op, arg))
+    return reach
+
+
+def _node_reach(op, arg) -> _Reach:
+    """Over-approximates what one parsed node matches; refuses what could see past a cut or behind one."""
+    if op is sre_constants.LITERAL:
+        return _char_reach(_symbols(chr(arg)))
+    if op is sre_constants.NOT_LITERAL:
+        return _char_reach(frozenset({_NON_SPACE} | ({_SPACE} if chr(arg) != " " else set())))
+    if op is sre_constants.ANY:
+        return _char_reach(frozenset({_SPACE, _NON_SPACE}))
+    if op is sre_constants.IN:
+        return _char_reach(_class_symbols(arg))
+    if op is sre_constants.BRANCH:
+        branches = [_sequence_reach(branch) for branch in arg[1]]
+        return _Reach(
+            any(branch.nullable for branch in branches),
+            frozenset().union(*(branch.first for branch in branches)),
+            frozenset().union(*(branch.last for branch in branches)),
+            any(branch.crosses for branch in branches),
+        )
+    if op is sre_constants.SUBPATTERN:
+        return _sequence_reach(arg[3])
+    if op is sre_constants.ATOMIC_GROUP:
+        return _sequence_reach(arg)
+    if op in _REPEATS:
+        low, high, body = arg
+        inner = _sequence_reach(body)
+        return _Reach(
+            low == 0 or inner.nullable,
+            inner.first,
+            inner.last,
+            inner.crosses or (high > 1 and _NON_SPACE in inner.last and _SPACE in inner.first),
+        )
+    if op in (sre_constants.ASSERT, sre_constants.ASSERT_NOT):
+        direction, body = arg
+        # A one-character lookahead that cannot match a space reads a cut's space as it reads the chunk's end.
+        if direction < 0 or body.getwidth()[1] > 1 or _SPACE in _sequence_reach(body).first:
+            raise _UnsupportedPattern(f"lookaround {op} reaches past a chunk cut")
+        return _EMPTY_REACH
+    raise _UnsupportedPattern(f"pattern node {op} is not analysed")
+
+
+def _property_stand_in(match: re.Match) -> str:
+    if match.group(1) == "P" or regex.search(rf"\p{{{match.group(2)}}}", _WHITESPACE):
+        raise _UnsupportedPattern(f"class {match.group(0)} can match whitespace")
+    return _PROPERTY_STAND_IN
+
+
+def _verify_cut_safe(pattern: str) -> None:
+    """Raises unless no match of ``pattern`` can be empty or hold a non-space followed by a space, and nothing it
+    asserts reads behind a position or more than one character ahead: then a split at a cut before a space that
+    follows a non-space joins the split of the two sides, as the regex scans each side alone exactly as it scans
+    them joined."""
+    try:
+        parsed = sre_parser.parse(_PROPERTY_CLASS.sub(_property_stand_in, pattern))
+    except re.error as exc:
+        raise _UnsupportedPattern(f"the stdlib parser refuses the pattern ({exc})") from exc
+    reach = _sequence_reach(parsed)
+    if reach.nullable or reach.crosses:
+        raise _UnsupportedPattern("a match can be empty or run from a non-space into a space")
+
+
+def _split_pattern(backend: Tokenizer) -> str | None:
+    """The regex of a ``Split`` (isolated) then ``ByteLevel`` (no regex, no prefix space) pre-tokenizer, else None."""
+    if backend.normalizer is not None or backend.pre_tokenizer is None:
+        return None
+    state = json.loads(backend.pre_tokenizer.__getstate__())
+    steps = state.get("pretokenizers") if state.get("type") == "Sequence" else None
+    if not steps or len(steps) != 2:
+        return None
+    split, byte_level = steps
+    if (
+        split.get("type") != "Split"
+        or split.get("behavior") != "Isolated"
+        or split.get("invert")
+        or "Regex" not in split.get("pattern", {})
+        or byte_level.get("type") != "ByteLevel"
+        or byte_level.get("add_prefix_space")
+        or byte_level.get("use_regex")
+    ):
+        return None
+    return split["pattern"]["Regex"]
+
+
+def _is_plain_bpe(model: Any) -> bool:
+    return (
+        isinstance(model, models.BPE)
+        and model.dropout is None
+        and not model.continuing_subword_prefix
+        and not model.end_of_word_suffix
+    )
+
+
+class _PieceIds(dict):
+    """A pre-token's ids: its UTF-8 bytes through ByteLevel's map, then the BPE model."""
+
+    def __init__(self, model: models.BPE):
+        super().__init__()
+        self._model = model
+
+    def __missing__(self, piece: str) -> tuple[int, ...]:
+        word = piece.encode("utf-8").decode("latin-1").translate(_BYTE_LEVEL)
+        ids = tuple(token.id for token in self._model.tokenize(word))
+        if len(self) >= _CACHE_LIMIT:
+            self.clear()
+        self[piece] = ids
+        return ids
+
+
+class _ChunkIds(dict):
+    """A chunk's ids, from the isolated split of the chunk alone; a chunk the split cannot vouch for is never cached,
+    so every text holding it encodes through the backend."""
+
+    def __init__(self, splitter: regex.Pattern, piece_ids: _PieceIds, added_tokens: re.Pattern | None):
+        super().__init__()
+        self._splitter = splitter
+        self._piece_ids = piece_ids
+        self._added_tokens = added_tokens
+
+    def _pieces(self, chunk: str) -> list[str]:
+        """The isolated split: each match and each unmatched run between matches. A chunk that does not open with a
+        match could continue the unmatched run ending the chunk before it."""
+        pieces, position = [], 0
+        for match in self._splitter.finditer(chunk):
+            start, end = match.span()
+            if start > position:
+                if position == 0:
+                    raise _BackendOnly
+                pieces.append(chunk[position:start])
+            pieces.append(chunk[start:end])
+            position = end
+        if chunk and position == 0:
+            raise _BackendOnly
+        if position < len(chunk):
+            pieces.append(chunk[position:])
+        return pieces
+
+    def __missing__(self, chunk: str) -> tuple[int, ...]:
+        # A character this interpreter's Unicode tables leave unassigned may be classed otherwise by the backend's
+        # regex engine; an added token is cut out of the text before pre-tokenization.
+        if not chunk.isascii() and any(unicodedata.category(char) == "Cn" for char in chunk):
+            raise _BackendOnly
+        if self._added_tokens is not None and self._added_tokens.search(chunk):
+            raise _BackendOnly
+        ids = tuple(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, self._pieces(chunk))))
+        if len(self) >= _CACHE_LIMIT:
+            self.clear()
+        self[chunk] = ids
+        return ids
+
+
+class ChunkCachedBpe:
+    """``backend.encode_batch_fast(texts, add_special_tokens=False)``'s ids, from cached chunk ids where it can."""
+
+    def __init__(self, backend: Tokenizer, pattern: str):
+        self._backend = backend
+        extracted = [
+            token.content
+            for token in backend.get_added_tokens_decoder().values()
+            if not (token.special and backend.encode_special_tokens)
+        ]
+        added_tokens = re.compile("|".join(map(re.escape, extracted))) if extracted else None
+        self._chunk_ids = _ChunkIds(regex.compile(pattern), _PieceIds(backend.model), added_tokens).__getitem__
+
+    def encode(self, texts: list[str]) -> list[list[int]]:
+        chunk_ids, cut, chain = self._chunk_ids, _CHUNK_CUT.split, itertools.chain.from_iterable
+        encoded, refused = [], []
+        for index, text in enumerate(texts):
+            try:
+                encoded.append(list(chain(map(chunk_ids, cut(text)))))
+            except _BackendOnly:
+                encoded.append(None)
+                refused.append(index)
+        if refused:
+            backend_ids = self._backend.encode_batch_fast([texts[i] for i in refused], add_special_tokens=False)
+            for index, encoding in zip(refused, backend_ids, strict=True):
+                encoded[index] = encoding.ids
+        return encoded
+
+
+def _build_chunk_cached_bpe(backend: Tokenizer) -> ChunkCachedBpe | None:
+    pattern = _split_pattern(backend)
+    if pattern is None or not _is_plain_bpe(backend.model):
+        return None
+    if any(" " in token.content for token in backend.get_added_tokens_decoder().values()):
+        return None
+    try:
+        _verify_cut_safe(pattern)
+        regex.compile(pattern)
+    except (_UnsupportedPattern, regex.error) as exc:
+        logger.debug("Raw-text chunk cache off for this pre-tokenizer: %s", exc)
+        return None
+    encoder = ChunkCachedBpe(backend, pattern)
+    expected = [encoding.ids for encoding in backend.encode_batch_fast(list(_PROBE_TEXTS), add_special_tokens=False)]
+    if encoder.encode(list(_PROBE_TEXTS)) != expected:
+        raise RuntimeError(
+            "The raw-text chunk cache and the tokenizer backend disagree on a probe text, so the cut analysis passed "
+            "a pre-tokenizer it should refuse: report the tokenizer, and set text_batch_size: 0 to encode per row."
+        )
+    return encoder
+
+
+def find_chunk_cached_bpe(tokenizer: Any) -> ChunkCachedBpe | None:
+    """This process's chunk-cached encoder for a fast tokenizer, built on first use, or None when its backend does
+    not qualify (a normalizer, another pre-tokenizer or model, or a regex the cut analysis cannot prove safe).
+    Raises when a qualifying backend still encodes a probe text differently."""
+    backend = tokenizer.backend_tokenizer
+    special_mode = backend.encode_special_tokens
+    built = _encoders.get(tokenizer)
+    if built is None or built[0] != special_mode:
+        built = (special_mode, _build_chunk_cached_bpe(backend))
+        _encoders[tokenizer] = built
+    return built[1]

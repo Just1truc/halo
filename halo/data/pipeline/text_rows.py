@@ -23,6 +23,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
+from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -200,7 +201,8 @@ def _uses_stock_fast_encode(tokenizer: Any) -> bool:
 def _encode_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
     """``tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]``. A stock fast tokenizer encodes
     through its backend's ``encode_batch_fast``, which skips the character offsets nothing here reads, after setting
-    the backend state that call sets; any other tokenizer, the gigatoken proxy included, takes its own call."""
+    the backend state that call sets, or through the chunk cache (:func:`find_chunk_cached_bpe`) where its backend
+    qualifies; any other tokenizer, the gigatoken proxy included, takes its own call."""
     if not _uses_stock_fast_encode(tokenizer):
         return tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
     tokenizer.set_truncation_and_padding(
@@ -214,6 +216,9 @@ def _encode_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
     backend = tokenizer.backend_tokenizer
     if backend.encode_special_tokens != tokenizer.split_special_tokens:
         backend.encode_special_tokens = tokenizer.split_special_tokens
+    chunk_cached = find_chunk_cached_bpe(tokenizer)
+    if chunk_cached is not None:
+        return chunk_cached.encode(texts)
     return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
