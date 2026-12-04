@@ -5,38 +5,77 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Track: opt-gpt-oss
+- Model: openai/gpt-oss-20b
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): gpt-oss-20b-tokenization-cpu16
+- Best-use tracks: none
 - Team lead: <!-- @github-handle -->
 - Branch of the public fork that holds the final code: <!-- for example work -->
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Raw-text preparation (`tokenize_dataset` in `halo/data/preprocessed/tokenization.py`) tokenized one document per map
+call, then ran a second full pass, a row-by-row filter, to drop the rows it had rejected.
+
+- The text map (`halo/data/pipeline/text_rows.py`) encodes up to `text_batch_size` documents per call (default 256)
+  and leaves rejected rows out of its own output by the same `is_valid_example` rule, so the split takes no filter
+  pass.
+- A stock fast tokenizer encodes through its backend's `encode_batch_fast`, which skips the character offsets the bake
+  never reads.
+- A forked map worker runs the parent's callable from its copy of the parent's memory instead of unpickling the
+  tokenizer (`halo/data/pipeline/coordinated_map.py`).
+- Each batch comes back as one Arrow table built from flat id buffers, so the writer converts no Python list per row.
+- Most of what remained was the pre-tokenizer regex. `halo/data/pipeline/chunk_cached_bpe.py` cuts each text before
+  every space that follows a non-space and caches the ids of each chunk in each worker: a recurring word is a dict
+  lookup, and only an unseen chunk runs the regex (through the `regex` module) and the backend's BPE model.
+
+The chunk cache keeps the ids exact:
+
+- A parse of the tokenizer's regex proves that no match can be empty or run from a non-space into a space. It also
+  proves that the regex reads nothing behind a position and at most one character ahead. A regex that fails stays on
+  `encode_batch_fast`.
+- Some texts go to the backend whole: those with an added token, a run the regex leaves unmatched at a cut, or a
+  character this interpreter's Unicode tables leave unassigned (the two regex engines may class it differently).
+- Probe texts must match the backend at build time, or the build raises.
+- A test checks that both engines split every assigned code point alike.
+- The kit's digest of every row's `input_ids` matches the base commit's.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
+side. The tokenize stage went from 4,313,749.6 to 12,243,511.3 text-tokens/s, a gain of 2.8383. The inputs and
+batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
+run on an H200 machine. `result.json` and the job log are under
+`competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16 --root /tmp/halo-reference
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+CPU only (the row pins 16 CPUs and 16 map workers); about 1 minute from an empty root and HF cache. Run it once in a
+checkout of `base_commit` and once in this branch, each with its own `--root`: both last lines start with
+`REFERENCE_RESULT` and hold the same `batch_digests_sha256`. It installs nothing: the `regex` module the cache uses is
+already in the public image, as a dependency of transformers.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Nothing outside Halo and the libraries its image already holds.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- Only `mode: text` preparation changes. Chat and VLM bakes keep the per-row path, and refuse a non-default
+  `text_batch_size`.
+- The chunk cache applies to a byte-level BPE tokenizer whose pre-tokenizer is one regex `Split` then `ByteLevel`,
+  with no normalizer and no added token holding a space (gpt-oss, and the cl100k form of Llama 3). Any other tokenizer
+  keeps `encode_batch_fast`.
+- The cut analysis reads the regex with the standard library's internal parser (`re._parser`); a parser it cannot read
+  leaves the tokenizer on `encode_batch_fast`.
+- Each map worker holds its own cache, emptied when it reaches its entry limit.
+- `text_batch_size: 0` restores the per-row path, filter pass included.
+- Measured on the gpt-oss row only; the other tokenization rows were not measured.
 
 ## Acknowledgment
 
