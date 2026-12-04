@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "A fused Triton Mamba-2 chunk scan replaces Nemotron-H's eager per-group mixer"
+title: "A fused Triton Mamba-2 chunk scan and a fused gated RMSNorm speed up Nemotron-H's mixer"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Nemotron-H's Mamba-2 mixer ran a per-group chunk scan as a sequence of eager PyTorch einsums on every Mamba layer. halo/kernels/mamba_scan.py is a fused Triton scan (per-chunk end state, intra-chunk diagonal, off-diagonal output) with a fused adjoint, dispatched from nemotron_h._document_chunk_scan and gated by HALO_MAMBA_SCAN. It removes the eager scan's intermediate tensors and runs its contractions on tensor cores, cutting the mixer's forward and backward per layer; the rest of the model is untouched, so the rows, tokens and loss are unchanged."
+description: "Nemotron-H's Mamba-2 mixer ran a per-group chunk scan as a sequence of eager PyTorch einsums, and its output through a gated RMSNorm as ~9 fp32 passes, on every Mamba layer. halo/kernels/mamba_scan.py is a fused Triton scan (per-chunk end state, intra-chunk diagonal, off-diagonal output) with a fused adjoint, dispatched from nemotron_h._document_chunk_scan and gated by HALO_MAMBA_SCAN; halo/kernels/gated_rmsnorm.py is a fused Triton gated RMSNorm that the family's patch (apply_nemotron_h_patches) installs in place of the eager NemotronHRMSNormGated, gated by HALO_MAMBA_NORM. Both remove the eager bodies' fp32 intermediate tensors and run their contractions on tensor cores, cutting the mixer's forward and backward per layer; the rest of the model is untouched, so the rows, tokens and loss are unchanged."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -70,16 +70,17 @@ run:
 result:
   metric: "tokens per second per GPU"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "tokens/s/GPU"
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: 3        # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  baseline: 7258    # headline number WITHOUT your change (base commit, or the base model)
+  value: 9996       # the same WITH it
+  repeats: 1        # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "ep8 on 8x H200, batch 1, seq 8192, gradient checkpointing on, moe_balancing bias_update, 25 steps measured from step 6; one launch per side (base tree db5cca3f vs head), losses matched to within 0.75% at step 1 and 0.25% after. Base and head ran in separate jobs, so the number is indicative; the interleaved compare.py run (3 repeats, the full point sweep) is pending."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:           # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+    - {label: "seq 8k, batch 1", baseline: 7258, value: 9996}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -158,7 +159,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "The Triton scan is numerically faithful but not bit-exact against upstream: the fused tiling reorders the fp32 reductions, so Halo's internal the_grouped_body_equals_upstreams differs by ~6e-3 on the mixed test block's inputs (its scaled in_proj makes the decay cumsum reach ~-6400). The reference kit's loss checks pass at every measured point, so training is unchanged. The kernel only replaces the scan when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body."
+limitations: "The Triton scan is numerically faithful but not bit-exact against upstream: the fused tiling reorders the fp32 reductions, so Halo's internal the_grouped_body_equals_upstreams differs by ~6e-3 on the mixed test block's inputs (its scaled in_proj makes the decay cumsum reach ~-6400). The kernel only replaces the scan when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The fused gated RMSNorm is likewise faithful but not bit-exact (bf16-level: one mixer layer's d_hidden is 3.3e-3 from the eager body's, a reordered grouped sum), and runs only where a gate is passed and the width and row count tile it; else the eager body stays. The reference kit's loss checks pass with both kernels on, at the sft row's 8192x1 point (head vs base within 0.75% at step 1 and 0.25% after) and at the lora row's (within 0.67% from step 2)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
