@@ -29,6 +29,8 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
 - Most of what remained was the pre-tokenizer regex. `halo/data/pipeline/chunk_cached_bpe.py` cuts each text before
   every space that follows a non-space and caches the ids of each chunk in each worker: a recurring word is a dict
   lookup, and only an unseen chunk runs the regex (through the `regex` module) and the backend's BPE model.
+  A text with no space after whitespace is cut by `str.split(" ")`, which cuts at the same places, and a
+  piece the vocabulary holds whole is read with `token_to_id` when the model ignores merges.
 
 The chunk cache keeps the ids exact:
 
@@ -44,7 +46,7 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,313,749.6 to 12,243,511.3 text-tokens/s, a gain of 2.8383. The inputs and
+side. The tokenize stage went from 5,094,632.4 to 15,576,567.2 text-tokens/s, a gain of 3.0574. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
@@ -55,7 +57,7 @@ run on an H200 machine. `result.json` and the job log are under
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16 --root /tmp/halo-reference
 ```
 
-CPU only (the row pins 16 CPUs and 16 map workers); about 1 minute from an empty root and HF cache. Run it once in a
+CPU only (the row pins 16 CPUs and 16 map workers); about 2 minutes from an empty root and HF cache. Run it once in a
 checkout of `base_commit` and once in this branch, each with its own `--root`: both last lines start with
 `REFERENCE_RESULT` and hold the same `batch_digests_sha256`. It installs nothing: the `regex` module the cache uses is
 already in the public image, as a dependency of transformers.
