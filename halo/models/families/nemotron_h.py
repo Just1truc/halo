@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
 from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -236,6 +237,24 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _patch_gated_rmsnorm() -> None:
+    """Replace the mixer's eager ``NemotronHRMSNormGated`` with the fused kernel where the width and row count tile it,
+    else the eager body. Idempotent by a marker on the forward, so a re-import cannot wrap it twice."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+    if getattr(original_forward, "_halo_fused_gated_rmsnorm", False):
+        return
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if gated_rmsnorm_available(hidden_states, gate, self.group_size):
+            return gated_rmsnorm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+        return original_forward(self, hidden_states, gate)
+
+    forward._halo_fused_gated_rmsnorm = True
+    patch_layer_forward(norm_cls, forward)
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -324,16 +343,23 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.__init__, ("self", "hidden_size", "group_size", "eps"), patch
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_rmsnorm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan per group and document, its gated mixer norm, its time-step limit, "
+            "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

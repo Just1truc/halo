@@ -14,8 +14,19 @@ _WARPS = 4
 
 
 def gated_rmsnorm_enabled() -> bool:
-    """Whether the fused gated RMSNorm replaces the eager ``NemotronHRMSNormGated`` (``HALO_MAMBA_NORM``)."""
-    return env_flag("HALO_MAMBA_NORM", False)
+    """Whether the fused gated RMSNorm replaces the eager ``NemotronHRMSNormGated`` (``HALO_MAMBA_NORM``, default on)."""
+    return env_flag("HALO_MAMBA_NORM", True)
+
+
+def gated_rmsnorm_available(hidden_states: torch.Tensor, gate: torch.Tensor | None, group_size: int) -> bool:
+    """Whether the fused kernel covers this call: CUDA, a gate, and a width and row count the tiles divide exactly. A
+    group size that is a power of two is what ``tl.arange`` over the group needs."""
+    if not (gated_rmsnorm_enabled() and gate is not None and hidden_states.is_cuda):
+        return False
+    last = hidden_states.shape[-1]
+    if last % group_size or group_size & (group_size - 1) or last < group_size:
+        return False
+    return (hidden_states.numel() // last) % _BR == 0
 
 
 @triton.jit
@@ -34,8 +45,9 @@ def _gated_rmsnorm_fwd(Xp, Gp, Wp, Op, D: tl.constexpr, GS: tl.constexpr, EPS: t
 
 
 @triton.jit
-def _gated_rmsnorm_bwd(DYp, Xp, Gp, Wp, DXp, DGp, DWp, D: tl.constexpr, GS: tl.constexpr, EPS: tl.constexpr,
-                       BR: tl.constexpr):
+def _gated_rmsnorm_bwd(
+    DYp, Xp, Gp, Wp, DXp, DGp, DWp, D: tl.constexpr, GS: tl.constexpr, EPS: tl.constexpr, BR: tl.constexpr
+):
     pr = tl.program_id(0)
     g = tl.program_id(1)
     rows = pr * BR + tl.arange(0, BR)
@@ -68,8 +80,9 @@ class _GatedRMSNorm(Function):
         x2 = x.reshape(-1, d)
         g2 = gate.reshape(-1, d)
         out = torch.empty_like(x2)
-        _gated_rmsnorm_fwd[(x2.shape[0] // _BR, d // group_size)](x2, g2, weight, out, D=d, GS=group_size, EPS=eps,
-                                                                  BR=_BR, num_warps=_WARPS)
+        _gated_rmsnorm_fwd[(x2.shape[0] // _BR, d // group_size)](
+            x2, g2, weight, out, D=d, GS=group_size, EPS=eps, BR=_BR, num_warps=_WARPS
+        )
         ctx.save_for_backward(x2, g2, weight)
         ctx.group_size = group_size
         ctx.eps = eps
@@ -83,9 +96,20 @@ class _GatedRMSNorm(Function):
         dx = torch.empty_like(x2)
         dg = torch.empty_like(g2)
         dw = torch.zeros_like(weight, dtype=torch.float32)
-        _gated_rmsnorm_bwd[(x2.shape[0] // _BR, d // ctx.group_size)](dout.reshape(-1, d).contiguous(), x2, g2, weight,
-                                                                     dx, dg, dw, D=d, GS=ctx.group_size, EPS=ctx.eps,
-                                                                     BR=_BR, num_warps=_WARPS)
+        _gated_rmsnorm_bwd[(x2.shape[0] // _BR, d // ctx.group_size)](
+            dout.reshape(-1, d).contiguous(),
+            x2,
+            g2,
+            weight,
+            dx,
+            dg,
+            dw,
+            D=d,
+            GS=ctx.group_size,
+            EPS=ctx.eps,
+            BR=_BR,
+            num_warps=_WARPS,
+        )
         return dx.reshape(ctx.shape), dg.reshape(ctx.shape), dw.to(weight.dtype), None, None
 
 
