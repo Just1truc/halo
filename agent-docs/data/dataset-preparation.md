@@ -89,8 +89,25 @@ per call; `0` encodes one document per call. Both paths apply the same EOS budge
 rejection rule, so the token IDs are identical; batching changes neither packing boundaries nor
 training labels. The batched map leaves rejected rows out itself, so the split takes no second filter
 pass, which re-read every row as Python lists. On the gpt-oss-20b tokenization reference row (16 CPUs)
-the two together ran 1.34× faster than per-row encoding. Each map process holds its own batch. Chat and
-VLM bakes refuse a non-default value.
+the two together ran 1.34× faster than per-row encoding. A stock fast tokenizer encodes each batch through
+its backend's `encode_batch_fast`, which skips the character offsets the bake never reads and returns the
+same IDs; a tokenizer class with its own call, and the gigatoken backend, keep their call. The map returns
+each batch as one Arrow table built from flat id buffers, at the types the per-row path stores, so the
+writer converts no Python list per row. Each map process holds its own batch. Chat and VLM bakes refuse a
+non-default value.
+
+A byte-level BPE tokenizer whose pre-tokenizer is one regex `Split` then `ByteLevel`, with no normalizer (gpt-oss,
+and the cl100k form of Llama 3), skips most of that regex (`halo/data/pipeline/chunk_cached_bpe.py`). Each text is
+cut before every space that follows a non-space, and each process caches the ids of every such chunk, so a recurring
+word is a dictionary lookup. A chunk the cache has not seen is split by the same regex in the `regex` module, and
+its pieces go through the backend's BPE model. The cut keeps the ids only when no match of the regex can be empty or
+run from a non-space into a space, and the regex reads nothing behind a position and at most one character ahead.
+The tokenizer's regex is checked for this by parsing it, and a regex that fails the check leaves the tokenizer on
+`encode_batch_fast`. The cache must also match the backend on a few probe texts; a mismatch raises. A text goes
+to the backend whole when one of its chunks holds an added token, a character this interpreter's Unicode tables
+leave unassigned (the two regex engines may class it differently), or a run the regex leaves unmatched at a cut.
+On 20,000 FineWeb-Edu documents with gpt-oss-20b's tokenizer, the encode ran 1.72× faster on one core, with
+identical ids.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
@@ -282,7 +299,9 @@ width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+rows and 50 s as packed text. A forked worker does not unpickle it: it runs the parent's callable from its copy of the
+parent's memory, so no worker rebuilds a captured tokenizer and all of them read one copy of its vocabulary. A
+spawned worker rebuilds it from the bytes.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
