@@ -302,7 +302,8 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text. A forked worker does not unpickle it: it runs the parent's callable from its copy of the
 parent's memory, so no worker rebuilds a captured tokenizer and all of them read one copy of its vocabulary. A
-spawned worker rebuilds it from the bytes.
+forked pool's tasks then carry the callable's cache name alone, and the bytes are never made. A spawned worker
+rebuilds the callable from the bytes.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

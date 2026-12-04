@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -135,11 +136,26 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
-def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
+def _workers_may_fork() -> bool:
+    """False once ``multiprocess`` has a start method other than fork. A pool fixes the method when it starts, so a
+    task pickled for its workers reads the method they start by; a pickle before any pool, such as the fingerprint
+    ``datasets`` takes, needs only the cache name."""
+    return multiprocess.get_start_method(allow_none=True) in (None, "fork")
+
+
+def _load_map_callable(payload: bytes | None, cache_key: str) -> Callable:
     """The bare callable a :class:`_PickledOnceCallable` pickled: the parent's own when this worker was forked while
     it was shared, else rebuilt from ``payload``."""
     inherited = _forked_worker_callables.get(cache_key)
-    return inherited if inherited is not None else ForkingPickler.loads(payload)
+    if inherited is not None:
+        return inherited
+    if payload is None:
+        raise RuntimeError(
+            f"The map callable {cache_key} was pickled without its bytes for workers forked from the parent, but this "
+            "worker holds no copy of it: start the map's pool by fork, or set the multiprocess start method before "
+            "the map begins."
+        )
+    return ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
@@ -159,8 +175,8 @@ class _PickledOnceCallable:
     @contextlib.contextmanager
     def shared_with_forked_workers(self):
         """For the block, a worker forked from this process runs this callable from its copy of the parent's memory,
-        so it neither unpickles a captured tokenizer nor holds a private copy of its vocabulary; a spawned worker still
-        rebuilds it from the bytes."""
+        so it neither unpickles a captured tokenizer nor holds a private copy of its vocabulary, and the callable
+        pickles to its cache name alone; under another start method a worker still rebuilds it from the bytes."""
         _forked_worker_callables[self._cache_key] = self._fn
         try:
             yield
@@ -168,6 +184,8 @@ class _PickledOnceCallable:
             _forked_worker_callables.pop(self._cache_key, None)
 
     def __reduce__(self):
+        if self._cache_key in _forked_worker_callables and _workers_may_fork():
+            return _load_map_callable, (None, self._cache_key)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))

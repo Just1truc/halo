@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""A multi-worker coordinated map or filter pickles its callable once (``datasets`` does per worker task, about a
-second each for a captured tokenizer) and writes what a single-process run writes. The cache name comes from the
-bare callable, so ranks at different worker counts name one file."""
+"""A multi-worker coordinated map or filter pickles its callable at most once (``datasets`` does per worker task,
+about a second each for a captured tokenizer), never for forked workers, and writes what a single-process run writes.
+The cache name comes from the bare callable, so ranks at different worker counts name one file."""
 
 import functools
 import json
@@ -92,6 +92,17 @@ def _isolated_cache(monkeypatch, tmp_path):
     _CountedState.pickles = 0
 
 
+def _worker_pickles() -> int:
+    """The pickles of a map's state with workers: none where they fork from this process, else the one payload."""
+    return 0 if coordination._workers_may_fork() else 1
+
+
+def _use_start_method(monkeypatch, start_method: str) -> None:
+    monkeypatch.setattr(
+        multiprocess.context._default_context, "_actual_context", multiprocess.get_context(start_method)
+    )
+
+
 @pytest.mark.parametrize("num_proc", [1, _WORKERS])
 def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
     mapped = coordinated_map(
@@ -105,14 +116,12 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
         fn_kwargs={"state": _CountedState(3)},
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == (1 if num_proc == 1 else _worker_pickles())
 
 
 @pytest.mark.parametrize("start_method", ["fork", "spawn"])
 def test_a_forked_worker_runs_the_parents_callable_and_a_spawned_one_rebuilds_it(monkeypatch, start_method):
-    monkeypatch.setattr(
-        multiprocess.context._default_context, "_actual_context", multiprocess.get_context(start_method)
-    )
+    _use_start_method(monkeypatch, start_method)
     mapped = coordinated_map(
         _ROWS, _builder_and_worker, desc="builder", num_proc=2, batched=True, fn_kwargs={"state": _BuiltHere()}
     )
@@ -122,6 +131,28 @@ def test_a_forked_worker_runs_the_parents_callable_and_a_spawned_one_rebuilds_it
     assert not coordination._forked_worker_callables
 
 
+@pytest.mark.parametrize(("start_method", "pickles"), [("fork", 0), ("spawn", 1)])
+def test_forked_workers_get_no_pickle_of_the_state(monkeypatch, start_method, pickles):
+    """Each task carries the callable; for a forked pool it carries the cache name alone."""
+    _use_start_method(monkeypatch, start_method)
+    mapped = coordinated_map(
+        _ROWS,
+        _scaled,
+        desc="scale",
+        num_proc=2,
+        batched=True,
+        with_indices=True,
+        fn_kwargs={"state": _CountedState(3)},
+    )
+    assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
+    assert _CountedState.pickles == pickles
+
+
+def test_a_worker_without_the_parents_callable_refuses_a_bare_name():
+    with pytest.raises(RuntimeError, match="start the map's pool by fork"):
+        coordination._load_map_callable(None, "absent")
+
+
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
     splits = DatasetDict({"train": _ROWS, "test": _ROWS.select(range(8))})
     filtered = coordinated_filter(
@@ -129,7 +160,7 @@ def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
     )
     assert filtered["train"]["x"] == [x for x in _ROWS["x"] if x % 4 == 0]
     assert filtered["test"]["x"] == [0, 4]
-    assert _CountedState.pickles == 1
+    assert _CountedState.pickles == _worker_pickles()
 
 
 def _rows_and_names(result: Dataset | DatasetDict) -> tuple:
@@ -211,13 +242,14 @@ def _scale_on_rank(rank: int, out_dir: str, per_node: bool) -> None:
         fn_kwargs={"state": _CountedState(3)},
     )
     record = {"y": list(mapped["y"]), "name": getattr(mapped, CACHE_KEY_ATTR), "pickles": _CountedState.pickles}
+    record["expected_pickles"] = _worker_pickles()
     with open(os.path.join(out_dir, f"rank-{rank}.json"), "w") as fh:
         json.dump(record, fh)
 
 
 @pytest.mark.parametrize("per_node", [False, True], ids=["shared-filesystem", "per-node-storage"])
 def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path, per_node):
-    """Every rank, writing or reading, pickles the state once and ends on the rows and cache name one process
+    """Every rank, writing or reading, pickles the state at most once and ends on the rows and cache name one process
     writes without workers."""
     reference = coordinated_map(
         _ROWS,
@@ -233,7 +265,8 @@ def test_every_rank_holds_the_single_process_rows_under_its_cache_name(tmp_path,
     run_gloo_ranks(_scale_on_rank, _RANKS, str(tmp_path), per_node, env=env)
     for rank in range(_RANKS):
         record = json.loads((tmp_path / f"rank-{rank}.json").read_text())
-        assert record == {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR), "pickles": 1}
+        pickles = record.pop("expected_pickles")
+        assert record == {"y": list(reference["y"]), "name": getattr(reference, CACHE_KEY_ATTR), "pickles": pickles}
 
 
 @pytest.mark.parametrize(
