@@ -331,8 +331,9 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     adt = (A[None, None, :] * dtp).float()
     AC = adt.reshape(b, Cs, chunk_size, H).permute(0, 1, 3, 2).cumsum(-1).contiguous()
     TOT = AC[..., -1].contiguous()
-    X = (hidden.float() * dtp[..., None]).reshape(b, Cs, chunk_size, H, P).contiguous()
-    Hd = hidden.float().reshape(b, Cs, chunk_size, H, P).contiguous()
+    hf = hidden.float()
+    X = (hf * dtp[..., None]).reshape(b, Cs, chunk_size, H, P).contiguous()
+    Hd = hf.reshape(b, Cs, chunk_size, H, P).contiguous()
     Bm = B.reshape(b, Cs, chunk_size, G, N).float().contiguous()
     Cm = C.reshape(b, Cs, chunk_size, G, N).float().contiguous()
     return b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm
@@ -407,7 +408,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
     d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())
     d_hidden = d_hidden.reshape(b, -1, H, P)
-    d_D = (DY.reshape(b, -1, H, P) * hidden.float()).sum(dim=(0, 1, 3))
+    d_D = (DY * Hd).sum(dim=(0, 1, 3))
     return d_hidden, d_dtpre.reshape(b, -1, H), d_A, dB.reshape(b, -1, G, N), dC.reshape(b, -1, G, N), d_D, \
         d_dtpre.sum(dim=(0, 1))
 
