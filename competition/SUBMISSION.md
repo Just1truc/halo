@@ -10,8 +10,8 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): tokenization
 - Reference row (optimization tracks): gpt-oss-20b-tokenization-cpu16
 - Best-use tracks: none
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Team lead: @Just1truc
+- Branch of the public fork that holds the final code: `tokenization` (Just1truc/halo)
 
 ## What changed and why
 
@@ -24,7 +24,8 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
 - A stock fast tokenizer encodes through its backend's `encode_batch_fast`, which skips the character offsets the bake
   never reads.
 - A forked map worker runs the parent's callable from its copy of the parent's memory instead of unpickling the
-  tokenizer (`halo/data/pipeline/coordinated_map.py`).
+  tokenizer (`halo/data/pipeline/coordinated_map.py`), and each task carries the callable's cache name rather than
+  its pickled bytes.
 - Each batch comes back as one Arrow table built from flat id buffers, so the writer converts no Python list per row.
 - Most of what remained was the pre-tokenizer regex. `halo/data/pipeline/chunk_cached_bpe.py` cuts each text before
   every space that follows a non-space and caches the ids of each chunk in each worker: a recurring word is a dict
@@ -46,10 +47,14 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 5,094,632.4 to 15,576,567.2 text-tokens/s, a gain of 3.0574. The inputs and
+side. The tokenize stage went from 4,389,913.7 to 14,864,169.5 text-tokens/s, a gain of 3.3860. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
+
+End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
+3,684.7 to 9,595.1 input rows/s, a gain of 2.6040, in another H200 job against the same base. Its `result.json` and
+log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
 
