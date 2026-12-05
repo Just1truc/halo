@@ -18,17 +18,21 @@ def expert_gemm(
     offs: torch.Tensor | None = None,
     lowp: LowpSpec | None = None,
     weight_cacheable: bool = True,
+    cached: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times ``[num_experts, K, N]`` weights, bf16 without a
     ``lowp``. ``weight_cacheable`` is False for FSDP2-managed weights, as FSDP2 pins the unsharded param's version counter and a cache keyed on it
     would serve the step-0 quantization forever."""
     if lowp is None or not lowp.enabled:
-        return grouped_mm(mat_a, mat_b, offs=offs)
+        return grouped_mm(mat_a, mat_b, offs=offs, cached=cached)
     if lowp.native:
         return deepgemm_grouped_gemm(mat_a, mat_b, offs=offs, lowp=lowp, weight_cacheable=weight_cacheable)
     quant_format = LOWP_RECIPES[lowp.precision].quant_format
     quantize_weight = cached_fake_quant if weight_cacheable else fake_quant
     # mat_b is [E, K, N]: the contraction is axis 1.
     return grouped_mm(
-        fake_quant(mat_a, quant_format, axis=-1), quantize_weight(mat_b, quant_format, axis=1), offs=offs
+        fake_quant(mat_a, quant_format, axis=-1),
+        quantize_weight(mat_b, quant_format, axis=1),
+        offs=offs,
+        cached=cached,
     )

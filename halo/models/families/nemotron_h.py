@@ -15,8 +15,9 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import env_flag, env_float
+from halo.env import env_flag
 from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
+from halo.kernels.grouped_mm import replay_budget_ok
 from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -38,12 +39,11 @@ _SCAN_REPLAY_OWNER = object()
 
 
 def _scan_replay_enabled() -> bool:
-    return env_flag("HALO_MAMBA_REPLAY", True)
+    return env_flag("HALO_RECOMPUTE_REPLAY", True)
 
 
 def _scan_replay_fits(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
-    """Whether the scan's saved tensors fit the replay budget: this rank's allocated memory plus theirs, under
-    ``HALO_MAMBA_REPLAY_FRACTION`` of the device. A long row that would not fit recomputes instead."""
+    """Whether the scan's saved tensors fit the replay budget. A long row that would not fit recomputes instead."""
     batch, length, heads, head_dim = hidden_states.shape
     groups, state = B.shape[2], B.shape[3]
     chunks = length // chunk_size
@@ -52,11 +52,7 @@ def _scan_replay_fits(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: 
         + 2 * batch * chunks * heads * head_dim * state
         + batch * chunks * groups * chunk_size * chunk_size
     )
-    total = torch.cuda.get_device_properties(hidden_states.device).total_memory
-    return (
-        torch.cuda.memory_allocated(hidden_states.device) + 4 * elements
-        <= env_float("HALO_MAMBA_REPLAY_FRACTION", 0.30) * total
-    )
+    return replay_budget_ok(hidden_states.device, 4 * elements)
 
 
 def _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:

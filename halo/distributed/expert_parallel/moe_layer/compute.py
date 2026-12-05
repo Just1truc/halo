@@ -10,14 +10,16 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, replay_budget_ok
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -26,6 +28,11 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+
+
+def _expert_replay_enabled() -> bool:
+    """Whether the checkpoint recompute replays the expert grouped GEMMs the no-grad pass cached (``HALO_RECOMPUTE_REPLAY``)."""
+    return env_flag("HALO_RECOMPUTE_REPLAY", True)
 
 
 class EPExpertComputeMixin:
@@ -322,14 +329,27 @@ class EPExpertComputeMixin:
         lowp: bool = True,
     ) -> torch.Tensor:
         """Grouped GEMM at this layer's quantization format; ``lowp=False`` keeps bf16 (the LoRA adapters).
-        Expert biases go through ``MoEExpertBiasGather``, never a fused bias."""
-        return expert_gemm(
-            mat_a,
-            mat_b,
-            offs=offs,
-            lowp=self._lowp if lowp else None,
-            weight_cacheable=self._lowp_weight_cacheable,
-        )
+        Expert biases go through ``MoEExpertBiasGather``, never a fused bias. Under a checkpoint scope the original
+        no-grad pass keeps the output in the scope's slot and the recompute replays it, so the expert GEMM runs once
+        per step, not twice."""
+        arguments = {
+            "offs": offs,
+            "lowp": self._lowp if lowp else None,
+            "weight_cacheable": self._lowp_weight_cacheable,
+        }
+        if not _expert_replay_enabled():
+            return expert_gemm(mat_a, mat_b, **arguments)
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled:
+            return expert_gemm(mat_a, mat_b, **arguments)
+        slot = scope.slot(self, "expert_gemm")
+        cached = slot.get("out")
+        if cached is not None:
+            return expert_gemm(mat_a, mat_b, cached=cached, **arguments)
+        out = expert_gemm(mat_a, mat_b, **arguments)
+        if not torch.is_grad_enabled() and replay_budget_ok(out.device, out.numel() * out.element_size()):
+            slot["out"] = out
+        return out
 
     def _compute_experts_loop(
         self,
