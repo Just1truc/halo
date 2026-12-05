@@ -27,6 +27,8 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
   tokenizer (`halo/data/pipeline/coordinated_map.py`), and each task carries the callable's cache name rather than
   its pickled bytes.
 - Each batch comes back as one Arrow table built from flat id buffers, so the writer converts no Python list per row.
+- The map's cache key hashes the serialized tokenizer as the backend writes it, less its per-call padding and
+  truncation, instead of parsing and re-serializing a vocabulary of megabytes (`halo/data/pipeline/map_cache_key.py`).
 - Most of what remained was the pre-tokenizer regex. `halo/data/pipeline/chunk_cached_bpe.py` cuts each text before
   every space that follows a non-space and caches the ids of each chunk in each worker: a recurring word is a dict
   lookup, and only an unseen chunk runs the regex (through the `regex` module) and the backend's BPE model.
@@ -47,13 +49,13 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,389,913.7 to 14,864,169.5 text-tokens/s, a gain of 3.3860. The inputs and
+side. The tokenize stage went from 4,260,532.6 to 15,840,972.4 text-tokens/s, a gain of 3.7181. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,684.7 to 9,595.1 input rows/s, a gain of 2.6040, in another H200 job against the same base. Its `result.json` and
+3,641.1 to 10,007.0 input rows/s, a gain of 2.7483, in the same H200 job against the same base. Its `result.json` and
 log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
