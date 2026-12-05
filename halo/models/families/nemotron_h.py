@@ -15,10 +15,11 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import env_flag, env_float
 from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
-from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled
+from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -29,6 +30,50 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+
+
+# One owner for every mixer's scan slot: the scope hands slots out in call order, and a checkpoint frame holds each
+# mixer's scan once, in the same order in both passes.
+_SCAN_REPLAY_OWNER = object()
+
+
+def _scan_replay_enabled() -> bool:
+    return env_flag("HALO_MAMBA_REPLAY", True)
+
+
+def _scan_replay_fits(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
+    """Whether the scan's saved tensors fit the replay budget: this rank's allocated memory plus theirs, under
+    ``HALO_MAMBA_REPLAY_FRACTION`` of the device. A long row that would not fit recomputes instead."""
+    batch, length, heads, head_dim = hidden_states.shape
+    groups, state = B.shape[2], B.shape[3]
+    chunks = length // chunk_size
+    elements = (
+        2 * batch * length * heads * head_dim
+        + 2 * batch * chunks * heads * head_dim * state
+        + batch * chunks * groups * chunk_size * chunk_size
+    )
+    total = torch.cuda.get_device_properties(hidden_states.device).total_memory
+    return (
+        torch.cuda.memory_allocated(hidden_states.device) + 4 * elements
+        <= env_float("HALO_MAMBA_REPLAY_FRACTION", 0.30) * total
+    )
+
+
+def _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit) -> torch.Tensor:
+    """The Triton scan; under a checkpoint scope the original no-grad pass keeps its saved tensors in the scope's slot
+    and the recompute replays them, so the scan's forward kernels run once per step, not twice."""
+    arguments = (hidden_states, dt, A, B, C, chunk_size, D, dt_bias)
+    options = {"dt_softplus": dt_softplus, "dt_limit": dt_limit}
+    scope = active_recompute_scope()
+    if scope is None or not scope.grad_enabled or not _scan_replay_enabled():
+        return mamba_chunk_scan(*arguments, **options)
+    slot = scope.slot(_SCAN_REPLAY_OWNER, "scan")
+    if scope.is_recompute:
+        return mamba_chunk_scan(*arguments, **options, saved=slot.get("saved"))
+    if torch.is_grad_enabled() or not _scan_replay_fits(hidden_states, B, chunk_size):
+        return mamba_chunk_scan(*arguments, **options)
+    slot["saved"] = saved = mamba_scan_saved(*arguments, **options)
+    return saved.out
 
 
 class _RowLayout(NamedTuple):
@@ -199,9 +244,7 @@ def _document_chunk_scan(
             and not return_final_states
             and hidden_states.shape[1] % chunk_size == 0
         ):
-            return mamba_chunk_scan(
-                hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=dt_softplus, dt_limit=dt_limit
-            )
+            return _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
         output, final_state = _grouped_chunk_scan(
             hidden_states, dt, A, B, C, initial_states=initial_states, **scan_arguments
         )

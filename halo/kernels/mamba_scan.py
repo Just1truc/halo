@@ -4,6 +4,8 @@ matrix and the backward is one descended pass; ``HALO_MAMBA_SCAN=0`` restores th
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -647,18 +649,35 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     )
 
 
+class SavedScan(NamedTuple):
+    """What the scan's adjoint reads besides its inputs: the forward's output, the diagonal ``G``, the off-diagonal
+    ``Q``, the chunk-end states ``ST`` and the running ``start``."""
+
+    out: torch.Tensor
+    gs: torch.Tensor
+    qs: torch.Tensor
+    st: torch.Tensor
+    states: torch.Tensor
+
+    @property
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self)
+
+
 class MambaChunkScan(Function):
     """The Triton scan as an autograd op over ``(hidden, dt, A, B, C, D, dt_bias)``; ``chunk_size``, ``dt_softplus``
-    and ``dt_limit`` are non-tensor arguments."""
+    and ``dt_limit`` are non-tensor arguments. ``saved`` is a :class:`SavedScan` of the same inputs, which replaces
+    the forward kernels."""
 
     @staticmethod
-    def forward(ctx, hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
+    def forward(ctx, hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, saved):
         ctx.chunk_size = chunk_size
-        out, Gs, Qs, ST, states = mamba_scan_forward(
-            hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True
-        )
-        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, Gs, Qs, ST, states)
-        return out
+        if saved is None:
+            saved = SavedScan(
+                *mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
+            )
+        ctx.save_for_backward(hidden, dt, A, B, C, D, dt_bias, saved.gs, saved.qs, saved.st, saved.states)
+        return saved.out
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -666,9 +685,22 @@ class MambaChunkScan(Function):
         d_hidden, d_dt, d_A, d_B, d_C, d_D, d_dt_bias = mamba_scan_backward(
             hidden, dt, A, B, C, ctx.chunk_size, D, dt_bias, grad_output, Gs, Qs, ST, states
         )
-        return d_hidden, d_dt, d_A, d_B, d_C, None, d_D, d_dt_bias, None, None
+        return d_hidden, d_dt, d_A, d_B, d_C, None, d_D, d_dt_bias, None, None, None
 
 
-def mamba_chunk_scan(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=True, dt_limit=(0.0, float("inf"))):
-    """The fused scan, differentiable in ``hidden``/``dt``/``A``/``B``/``C``/``D``/``dt_bias``."""
-    return MambaChunkScan.apply(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
+def mamba_chunk_scan(
+    hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=True, dt_limit=(0.0, float("inf")), saved=None
+):
+    """The fused scan, differentiable in ``hidden``/``dt``/``A``/``B``/``C``/``D``/``dt_bias``; ``saved`` replays a
+    :func:`mamba_scan_saved` of these inputs instead of running the forward."""
+    return MambaChunkScan.apply(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, saved)
+
+
+@torch.no_grad()
+def mamba_scan_saved(
+    hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus=True, dt_limit=(0.0, float("inf"))
+) -> SavedScan:
+    """The forward's output with everything the adjoint reads, for a later :func:`mamba_chunk_scan` replay."""
+    return SavedScan(
+        *mamba_scan_forward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit, return_g=True)
+    )
