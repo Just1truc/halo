@@ -35,6 +35,9 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
 
+# Where a serialized backend's header (its version and that per-call state) ends and its content begins.
+_BACKEND_CONTENT_START = ',"added_tokens":'
+
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
 _content_sig_failed_warned: set[str] = set()
@@ -78,6 +81,25 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _backend_content_sig(serialized: str) -> str:
+    """md5 of a serialized fast backend less its per-call state. A header of only the version and that state is cut
+    off and the rest hashed as serialized, which spares parsing and re-serializing a vocabulary of megabytes; any
+    other layout is parsed and hashed without the state."""
+    cut = serialized.find(_BACKEND_CONTENT_START)
+    try:
+        header = json.loads(serialized[:cut] + "}") if cut > 0 else None
+    except ValueError:
+        header = None
+    if isinstance(header, dict) and set(header) <= {"version", *_MUTABLE_BACKEND_STATE_KEYS}:
+        content = f"{header.get('version')}{serialized[cut:]}"
+    else:
+        state = json.loads(serialized)
+        for key in _MUTABLE_BACKEND_STATE_KEYS:
+            state.pop(key, None)
+        content = json.dumps(state, sort_keys=True)
+    return hashlib.md5(content.encode()).hexdigest()[:16]
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -85,10 +107,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return _backend_content_sig(backend.to_str())
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]

@@ -190,7 +190,8 @@ Downstream map/filter caches key on a forced deterministic fingerprint (`load_da
 an in-place re-push cannot serve stale mapped rows.
 
 A tokenizer or processor in the map's `fn_kwargs` keys by content, not by path: the fast
-backend's serialized state (vocabulary, merges, normalizer), else the sorted vocabulary table, plus the
+backend's serialized state (vocabulary, merges, normalizer) less its per-call padding and truncation, hashed as
+the backend writes it, else the sorted vocabulary table, plus the
 chat-template hash and the special-token ids. `name_or_path` is the fallback only where no
 content is readable. A resume that repoints the load at the run's own checkpoint therefore
 reuses the map cache instead of re-tokenizing the corpus, and an edited vocabulary, template or

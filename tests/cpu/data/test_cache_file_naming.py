@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 import ast
 import inspect
+import subprocess
+import sys
 
 import pytest
 from datasets import Dataset, DatasetDict
@@ -28,6 +30,7 @@ from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import (
     CACHE_KEY_ATTR,
+    _backend_content_sig,
     _closure_fingerprint,
     _tokenizer_content_sig,
     function_cache_id,
@@ -366,6 +369,50 @@ def test_tokenizer_content_sig_still_separates_different_vocabs():
     templated = _backend(dict(shared))
     templated.post_processor = TemplateProcessing(single="a $A", special_tokens=[("a", 1)])
     assert _tokenizer_content_sig(_Fast(templated)) != same, "a post-processor change must key a different cache"
+
+
+def test_a_backend_header_holding_more_than_its_state_is_parsed():
+    """The header is cut off unread only while it holds nothing but the version and the per-call state; content
+    before ``added_tokens`` must still key the cache, and the state must still be dropped."""
+    body = ',"added_tokens":[],"model":{"vocab":{"a":0}}}'
+    plain = _backend_content_sig('{"version":"1.0","truncation":null,"padding":null' + body)
+    assert plain == _backend_content_sig('{"version":"1.0","truncation":{"max_length":2},"padding":null' + body)
+    normalized = '{"version":"1.0","normalizer":{"type":"NFC"},"truncation":%s' + body
+    assert _backend_content_sig(normalized % "null") == _backend_content_sig(normalized % '{"max_length":2}')
+    assert _backend_content_sig(normalized % "null") != plain, "content in the header must key a different cache"
+
+
+_TEMPLATED_SIG_PROBE = """
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.processors import TemplateProcessing
+from halo.data.pipeline.map_cache_key import _tokenizer_content_sig
+
+class Fast:
+    def __init__(self, backend):
+        self.backend_tokenizer = backend
+
+specials = [f"<s{i}>" for i in range(16)]
+backend = Tokenizer(WordLevel(vocab={"[UNK]": 0, **{s: i + 1 for i, s in enumerate(specials)}}, unk_token="[UNK]"))
+backend.post_processor = TemplateProcessing(
+    single=" ".join(specials) + " $A", special_tokens=[(s, i + 1) for i, s in enumerate(specials)]
+)
+print(_tokenizer_content_sig(Fast(backend)))
+"""
+
+
+def test_a_backends_signature_is_the_same_in_every_process():
+    """The serialized backend is hashed as written, so a map it writes in a process-seeded order (a post-processor's
+    special tokens) would key each rank's cache differently and every peer would re-run the writer's map."""
+    sigs = {
+        subprocess.run(
+            [sys.executable, "-c", _TEMPLATED_SIG_PROBE], capture_output=True, text=True, check=True, cwd=REPO_ROOT
+        )
+        .stdout.strip()
+        .splitlines()[-1]
+        for _ in range(3)
+    }
+    assert len(sigs) == 1, sigs
 
 
 def test_kwargs_scalar_lists_distinct():
