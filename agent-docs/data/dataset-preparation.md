@@ -92,14 +92,14 @@ pass, which re-read every row as Python lists. On the gpt-oss-20b tokenization r
 the two together ran 1.34× faster than per-row encoding. A stock fast tokenizer encodes each batch through
 its backend's `encode_batch_fast`, which skips the character offsets the bake never reads and returns the
 same IDs; a tokenizer class with its own call, and the gigatoken backend, keep their call. The map returns
-each batch as one Arrow table built from flat id buffers, at the types the per-row path stores, so the
-writer converts no Python list per row. Each map process holds its own batch. Chat and VLM bakes refuse a
+each batch as one Arrow table built from each document's ids as int32 bytes, at the types the per-row path
+stores, so neither the map nor the writer converts an id to a Python int. Each map process holds its own batch. Chat and VLM bakes refuse a
 non-default value.
 
 A byte-level BPE tokenizer whose pre-tokenizer is one regex `Split` then `ByteLevel`, with no normalizer (gpt-oss,
 and the cl100k form of Llama 3), skips most of that regex (`halo/data/pipeline/chunk_cached_bpe.py`). Each text is
-cut before every space that follows a non-space, and each process caches the ids of every such chunk, so a recurring
-word is a dictionary lookup. A text with no space after whitespace is cut by `str.split(" ")`, which cuts at
+cut before every space that follows a non-space, and each process caches the ids of every such chunk as int32 bytes,
+so a recurring word is a dictionary lookup and a text's ids are one join of its chunks' bytes. A text with no space after whitespace is cut by `str.split(" ")`, which cuts at
 the same places. A chunk the cache has not seen is split by the same regex in the `regex` module, and
 its pieces go through the backend's BPE model. The cut keeps the ids only when no match of the regex can be empty or
 run from a non-space into a space, and the regex reads nothing behind a position and at most one character ahead.

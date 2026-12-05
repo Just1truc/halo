@@ -1,7 +1,6 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
-import itertools
 from collections.abc import Callable
 from typing import Any
 
@@ -23,7 +22,7 @@ from halo.data.conversation import (
     reject_image_content,
     resolve_json_value,
 )
-from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe
+from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe, int32_ids
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -161,27 +160,38 @@ def build_chat_row_processor(
     return process_row
 
 
+def _text_id_cap(max_length: int, eos_id: int | None, truncate: bool) -> int | None:
+    """The most ids a document keeps before its EOS, which the ``max_length`` budget counts; None without a cap."""
+    if not truncate:
+        return None
+    return max_length - 1 if eos_id is not None else max_length
+
+
 def _budgeted_text_ids(ids: list[int], max_length: int, eos_id: int | None, truncate: bool) -> list[int]:
     """A document's ids within the ``max_length`` budget, the EOS counted in it, then the EOS."""
-    if truncate:
-        cap = max_length - 1 if eos_id is not None else max_length
-        if len(ids) > cap:
-            ids = ids[:cap]
+    cap = _text_id_cap(max_length, eos_id, truncate)
+    if cap is not None and len(ids) > cap:
+        ids = ids[:cap]
     if eos_id is not None:
         ids = ids + [eos_id]
     return ids
 
 
-def _token_rows_table(rows: list[list[int]]) -> pa.Table:
-    """``rows`` as ``input_ids`` with an all-ones ``attention_mask``, at the Arrow types the writer infers for those
-    columns from lists, built from flat buffers so the writer converts no Python list per row."""
-    lengths = np.fromiter(map(len, rows), np.int32, len(rows))
+def _token_rows_table(encoded: list[bytes], max_length: int, eos_id: int | None, truncate: bool) -> pa.Table:
+    """Each document's :func:`int32_ids` within the budget :func:`_budgeted_text_ids` applies, the empty ones left
+    out, as ``input_ids`` with an all-ones ``attention_mask`` at the Arrow types the writer infers for those columns
+    from lists, built from one buffer so neither this nor the writer converts an id to a Python int."""
+    cap = _text_id_cap(max_length, eos_id, truncate)
+    cut = None if cap is None else 4 * cap
+    eos = int32_ids([eos_id]) if eos_id is not None else b""
+    rows = [ids[:cut] + eos for ids in encoded]
+    rows = [ids for ids in rows if ids]
+    lengths = np.fromiter(map(len, rows), np.int32, len(rows)) // 4
     offsets = np.zeros(len(rows) + 1, np.int32)
     np.cumsum(lengths, out=offsets[1:])
-    total = int(offsets[-1])
     offsets = pa.array(offsets)
-    ids = pa.array(np.fromiter(itertools.chain.from_iterable(rows), np.int32, total))
-    mask = pa.array(np.ones(total, np.int8))
+    ids = pa.array(np.frombuffer(b"".join(rows), np.int32))
+    mask = pa.array(np.ones(len(ids), np.int8))
     return pa.Table.from_arrays(
         [pa.ListArray.from_arrays(offsets, ids), pa.ListArray.from_arrays(offsets, mask)],
         schema=_TOKEN_ROWS_SCHEMA,
@@ -198,13 +208,14 @@ def _uses_stock_fast_encode(tokenizer: Any) -> bool:
     )
 
 
-def _encode_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
-    """``tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]``. A stock fast tokenizer encodes
-    through its backend's ``encode_batch_fast``, which skips the character offsets nothing here reads, after setting
-    the backend state that call sets, or through the chunk cache (:func:`find_chunk_cached_bpe`) where its backend
-    qualifies; any other tokenizer, the gigatoken proxy included, takes its own call."""
+def _encode_documents(tokenizer: Any, texts: list[str]) -> list[bytes]:
+    """``tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]`` as :func:`int32_ids` bytes. A
+    stock fast tokenizer encodes through its backend's ``encode_batch_fast``, which skips the character offsets nothing
+    here reads, after setting the backend state that call sets, or through the chunk cache
+    (:func:`find_chunk_cached_bpe`) where its backend qualifies; any other tokenizer, the gigatoken proxy included,
+    takes its own call."""
     if not _uses_stock_fast_encode(tokenizer):
-        return tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+        return list(map(int32_ids, tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]))
     tokenizer.set_truncation_and_padding(
         padding_strategy=PaddingStrategy.DO_NOT_PAD,
         truncation_strategy=TruncationStrategy.DO_NOT_TRUNCATE,
@@ -219,7 +230,7 @@ def _encode_documents(tokenizer: Any, texts: list[str]) -> list[list[int]]:
     chunk_cached = find_chunk_cached_bpe(tokenizer)
     if chunk_cached is not None:
         return chunk_cached.encode(texts)
-    return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    return [int32_ids(encoding.ids) for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
 def build_text_batch_processor(
@@ -238,8 +249,7 @@ def build_text_batch_processor(
         # A missing text column has the same outcome as a missing field in every row.
         texts = [text for text in batch.get(text_field, ()) if isinstance(text, str) and text]
         encoded = _encode_documents(tokenizer, texts) if texts else []
-        rows = (_budgeted_text_ids(ids, max_length, eos_id, truncate) for ids in encoded)
-        return _token_rows_table([ids for ids in rows if ids])
+        return _token_rows_table(encoded, max_length, eos_id, truncate)
 
     return process_batch
 

@@ -8,7 +8,7 @@ import regex
 from tokenizers import Regex, models, normalizers, pre_tokenizers
 
 from halo.data.pipeline import chunk_cached_bpe
-from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe
+from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe, int32_ids
 from halo.data.pipeline.text_rows import build_text_batch_processor
 from tests.common.byte_bpe import TEXT_CASES, build_byte_bpe_tokenizer
 
@@ -56,7 +56,7 @@ def _with_one_merge(tokenizer, left: str, right: str):
 
 
 def _backend_ids(tokenizer, texts):
-    return [e.ids for e in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)]
+    return [int32_ids(e.ids) for e in tokenizer.backend_tokenizer.encode_batch_fast(texts, add_special_tokens=False)]
 
 
 def test_a_character_unassigned_here_leaves_its_text_to_the_backend():

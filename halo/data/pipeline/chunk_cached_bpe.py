@@ -2,6 +2,7 @@
 corpus's recurring words skip the backend's pre-tokenizer regex. A tokenizer qualifies only where its pre-tokenizer
 provably splits at every chunk cut; the rest, and any text the cache cannot vouch for, encode through the backend."""
 
+import array
 import itertools
 import json
 import logging
@@ -21,8 +22,8 @@ logger = logging.getLogger(__name__)
 _CHUNK_CUT = re.compile(r"(?<=\S)(?= )")
 
 # A space after whitespace, where no cut falls: a text without one cuts before every space but a leading one, as
-# ``str.split(" ")`` does.
-_SPACE_AFTER_WHITESPACE = re.compile(r"\s ")
+# ``str.split(" ")`` does. Found from the space, which the scan reaches faster than the whitespace before it.
+_SPACE_AFTER_WHITESPACE = re.compile(r" (?<=\s )")
 
 # Entries a cache holds before it is emptied, about 150 bytes each; a worker's corpus share rarely holds more.
 _CACHE_LIMIT = 1 << 20
@@ -262,9 +263,15 @@ class _PieceIds(dict):
         return ids
 
 
+def int32_ids(ids) -> bytes:
+    """Token ids as native-order int32 bytes, the form this module's encodings take."""
+    return array.array("i", ids).tobytes()
+
+
 class _ChunkIds(dict):
-    """A chunk's ids, keyed by the chunk less ``prefix``, from the isolated split of the chunk alone; a chunk the
-    split cannot vouch for is never cached, so every text holding it encodes through the backend."""
+    """A chunk's ids as :func:`int32_ids` bytes, keyed by the chunk less ``prefix``, from the isolated split of the
+    chunk alone; a chunk the split cannot vouch for is never cached, so every text holding it encodes through the
+    backend."""
 
     def __init__(self, splitter: regex.Pattern, piece_ids: _PieceIds, prefix: str):
         super().__init__()
@@ -300,7 +307,7 @@ class _ChunkIds(dict):
         # Matches covering the whole chunk leave no unmatched run, so they are the isolated split.
         if sum(map(len, pieces)) != len(chunk):
             pieces = self._pieces(chunk)
-        ids = tuple(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, pieces)))
+        ids = int32_ids(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, pieces)))
         if len(self) >= _CACHE_LIMIT:
             self.clear()
         self[key] = ids
@@ -308,7 +315,8 @@ class _ChunkIds(dict):
 
 
 class ChunkCachedBpe:
-    """``backend.encode_batch_fast(texts, add_special_tokens=False)``'s ids, from cached chunk ids where it can."""
+    """``backend.encode_batch_fast(texts, add_special_tokens=False)``'s ids as :func:`int32_ids` bytes per text, from
+    cached chunk ids where it can, so a text's ids are one join of its chunks' bytes."""
 
     def __init__(self, backend: Tokenizer, pattern: str):
         self._backend = backend
@@ -325,9 +333,9 @@ class ChunkCachedBpe:
         # Chunks after a space, keyed without it, for the texts ``str.split(" ")`` cuts.
         self._spaced_chunk_ids = _ChunkIds(splitter, piece_ids, " ").__getitem__
 
-    def encode(self, texts: list[str]) -> list[list[int]]:
+    def encode(self, texts: list[str]) -> list[bytes]:
         chunk_ids, spaced_chunk_ids = self._chunk_ids, self._spaced_chunk_ids
-        cut, uncut, chain = _CHUNK_CUT.split, _SPACE_AFTER_WHITESPACE.search, itertools.chain.from_iterable
+        cut, uncut, join, rest = _CHUNK_CUT.split, _SPACE_AFTER_WHITESPACE.search, b"".join, itertools.islice
         added = self._added_tokens.search if self._added_tokens is not None else None
         encoded, refused = [], []
         for index, text in enumerate(texts):
@@ -335,19 +343,17 @@ class ChunkCachedBpe:
                 if added is not None and added(text):
                     raise _BackendOnly
                 if uncut(text) is None:
-                    first, *rest = text.split(" ")
-                    ids = list(chunk_ids(first))
-                    ids.extend(chain(map(spaced_chunk_ids, rest)))
-                    encoded.append(ids)
+                    parts = text.split(" ")
+                    encoded.append(chunk_ids(parts[0]) + join(map(spaced_chunk_ids, rest(parts, 1, None))))
                 else:
-                    encoded.append(list(chain(map(chunk_ids, cut(text)))))
+                    encoded.append(join(map(chunk_ids, cut(text))))
             except _BackendOnly:
                 encoded.append(None)
                 refused.append(index)
         if refused:
             backend_ids = self._backend.encode_batch_fast([texts[i] for i in refused], add_special_tokens=False)
             for index, encoding in zip(refused, backend_ids, strict=True):
-                encoded[index] = encoding.ids
+                encoded[index] = int32_ids(encoding.ids)
         return encoded
 
 
@@ -364,7 +370,8 @@ def _build_chunk_cached_bpe(backend: Tokenizer) -> ChunkCachedBpe | None:
         logger.debug("Raw-text chunk cache off for this pre-tokenizer: %s", exc)
         return None
     encoder = ChunkCachedBpe(backend, pattern)
-    expected = [encoding.ids for encoding in backend.encode_batch_fast(list(_PROBE_TEXTS), add_special_tokens=False)]
+    probes = backend.encode_batch_fast(list(_PROBE_TEXTS), add_special_tokens=False)
+    expected = [int32_ids(encoding.ids) for encoding in probes]
     if encoder.encode(list(_PROBE_TEXTS)) != expected:
         raise RuntimeError(
             "The raw-text chunk cache and the tokenizer backend disagree on a probe text, so the cut analysis passed "
