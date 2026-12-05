@@ -27,9 +27,9 @@
  ],
  "warm_up": "run",
  "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
- "head_commit": "9720e93fbe986fd37a1c5ce3f62c34ac5cd480cf",
+ "head_commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
  "head": {
-  "commit": "9720e93fbe986fd37a1c5ce3f62c34ac5cd480cf",
+  "commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -140,49 +140,49 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3833.6208548974505,
+   "base_rate": 3494.4263899080966,
    "base_repeats": [
-    4104.079454978249,
-    3764.4932992019276,
-    3833.6208548974505
+    3532.071206555524,
+    3494.4263899080966,
+    3463.2034632034633
    ],
    "base_launches": [
     {
-     "input_rows_per_second": 4104.079454978249,
+     "input_rows_per_second": 3532.071206555524,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 3764.4932992019276,
+     "input_rows_per_second": 3494.4263899080966,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 3833.6208548974505,
+     "input_rows_per_second": 3463.2034632034633,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 11149.51499609767,
+   "head_rate": 10779.346771585642,
    "head_repeats": [
-    11149.51499609767,
-    11129.660545353367,
-    12521.91334835963
+    10743.446497636442,
+    10779.346771585642,
+    10968.520346605243
    ],
    "head_launches": [
     {
-     "input_rows_per_second": 11149.51499609767,
+     "input_rows_per_second": 10743.446497636442,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 11129.660545353367,
+     "input_rows_per_second": 10779.346771585642,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 12521.91334835963,
+     "input_rows_per_second": 10968.520346605243,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.17716209746850667,
+   "noise_margin": 0.03941576423011839,
    "within_noise": false,
-   "speedup": 2.9083509867320774,
+   "speedup": 3.084725665624663,
    "checks": {
     "inputs": {
      "pass": true,
@@ -223,14 +223,14 @@
   }
  ],
  "verdict": {
-  "gain": 2.908350986732077,
+  "gain": 3.0847256656246635,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 248.6,
- "launch_seconds": 247.0,
+ "wall_seconds": 293.9,
+ "launch_seconds": 290.8,
  "launches": 8
 }

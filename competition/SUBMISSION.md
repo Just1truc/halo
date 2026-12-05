@@ -28,6 +28,9 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
   its pickled bytes.
 - Each batch comes back as one Arrow table built from one buffer of int32 ids: the chunk cache stores each chunk's ids
   as int32 bytes, so a text's ids are one join and no id is ever a Python int.
+- A chunk the cache misses joins its pieces' cached bytes. An ASCII one, most of them, is split by the stdlib `re`
+  engine on the regex with each `\p{...}` class spelled out by its ASCII members, checked against `regex` on every
+  ASCII character when the encoder is built, since the stdlib engine's call costs less.
 - The map's cache key hashes the serialized tokenizer as the backend writes it, less its per-call padding and
   truncation, instead of parsing and re-serializing a vocabulary of megabytes (`halo/data/pipeline/map_cache_key.py`).
 - Most of what remained was the pre-tokenizer regex. `halo/data/pipeline/chunk_cached_bpe.py` cuts each text before
@@ -50,13 +53,13 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,852,087.6 to 20,464,473.2 text-tokens/s, a gain of 4.2177. The inputs and
+side. The tokenize stage went from 3,914,283.3 to 20,377,117.3 text-tokens/s, a gain of 5.2058. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,833.6 to 11,149.5 input rows/s, a gain of 2.9084, in the same H200 job against the same base. Its `result.json` and
+3,494.4 to 10,779.3 input rows/s, a gain of 3.0847, in the same H200 job against the same base. Its `result.json` and
 log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
