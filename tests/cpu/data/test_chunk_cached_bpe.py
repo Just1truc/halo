@@ -1,6 +1,7 @@
 """The chunk-cached encoder returns the backend's ids for every text, takes only pre-tokenizers whose regex provably
 splits at each chunk cut, and refuses loudly when a probe disagrees."""
 
+import random
 import unicodedata
 
 import pytest
@@ -159,6 +160,46 @@ def _isolated_split(pattern: regex.Pattern, text: str) -> list[str]:
         pieces.append(match.group())
         position = match.end()
     return pieces + ([text[position:]] if position < len(text) else [])
+
+
+def _ascii_texts() -> list[str]:
+    """Every ASCII character beside every other, then random ASCII runs weighted to the classes the patterns tell
+    apart (letters of each case, digits, punctuation, the apostrophe and whitespace, U+001C to U+001F among it)."""
+    ascii_chars = [chr(code) for code in range(128)]
+    pairs = ["".join(pair) for pair in zip(ascii_chars * 128, sorted(ascii_chars * 128), strict=True)]
+    rng = random.Random(0)
+    weighted = ascii_chars + list("aAzZ09 ' \n\t\x1c\x1f.,/") * 8
+    runs = ["".join(rng.choices(weighted, k=rng.randint(1, 24))) for _ in range(20_000)]
+    return pairs + runs
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [_O200K, _CL100K, r"[\p{Lt}]+|\S+|\s+", r"\p{Lt}+|[^\p{Lt}\s]+|\s+", r"[]\p{L}]+|\s+|\S"],
+    ids=["o200k", "cl100k", "set-without-ascii-member", "class-without-ascii-member", "set-opening-with-bracket"],
+)
+def test_the_ascii_splitter_splits_ascii_text_as_regex_does(pattern):
+    """ASCII chunks split with the stdlib engine, on the pattern spelled out by the classes' ASCII members; ``\\s``
+    alone holds U+001C to U+001F for the stdlib and not for ``regex``."""
+    splitter = regex.compile(pattern)
+    ascii_splitter = chunk_cached_bpe._ascii_splitter(pattern, splitter)
+    assert ascii_splitter is not None
+    for text in _ascii_texts():
+        assert ascii_splitter.findall(text) == splitter.findall(text), repr(text)
+
+
+def test_a_non_ascii_chunk_splits_with_regex():
+    """The ASCII splitter reads ``é`` as no letter, so ``café`` would part before it; the merge of ``f`` with the first
+    UTF-8 byte of ``é`` applies only where the chunk stays one pre-token, as the backend keeps it."""
+    texts = ["café", "x café au lait"]
+    tokenizer = _with_one_merge(_tokenizer(_O200K), "f", "\xc3")
+    assert find_chunk_cached_bpe(tokenizer).encode(texts) == _backend_ids(tokenizer, texts)
+
+
+def test_without_an_ascii_splitter_every_text_gets_the_backend_ids(monkeypatch):
+    monkeypatch.setattr(chunk_cached_bpe, "_ascii_splitter", lambda pattern, splitter: None)
+    tokenizer = _tokenizer(_O200K)
+    assert find_chunk_cached_bpe(tokenizer).encode(_TEXTS) == _backend_ids(tokenizer, _TEXTS)
 
 
 @pytest.mark.parametrize("pattern", [_O200K, _CL100K], ids=["o200k", "cl100k"])

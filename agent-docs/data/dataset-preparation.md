@@ -100,8 +100,9 @@ A byte-level BPE tokenizer whose pre-tokenizer is one regex `Split` then `ByteLe
 and the cl100k form of Llama 3), skips most of that regex (`halo/data/pipeline/chunk_cached_bpe.py`). Each text is
 cut before every space that follows a non-space, and each process caches the ids of every such chunk as int32 bytes,
 so a recurring word is a dictionary lookup and a text's ids are one join of its chunks' bytes. A text with no space after whitespace is cut by `str.split(" ")`, which cuts at
-the same places. A chunk the cache has not seen is split by the same regex in the `regex` module, and
-its pieces go through the backend's BPE model. The cut keeps the ids only when no match of the regex can be empty or
+the same places. A chunk the cache has not seen is split by the same regex in the `regex` module, an ASCII chunk
+by the stdlib engine on the regex with each `\p{...}` class spelled out by its ASCII members (checked against
+`regex` on every ASCII character when the cache is built), and its pieces go through the backend's BPE model. The cut keeps the ids only when no match of the regex can be empty or
 run from a non-space into a space, and the regex reads nothing behind a position and at most one character ahead.
 The tokenizer's regex is checked for this by parsing it, and a regex that fails the check leaves the tokenizer on
 `encode_batch_fast`. The cache must also match the backend on a few probe texts; a mismatch raises. A text goes

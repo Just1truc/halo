@@ -36,6 +36,15 @@ _PROPERTY_STAND_IN = "\\ue000"
 
 _PROPERTY_CLASS = re.compile(r"\\([pP])\{([^}]*)\}")
 
+# The property classes the stdlib engine lacks, spelled out by their ASCII members for the ASCII splitter. Under
+# ``re.ASCII`` its ``\s``, ``\d`` and ``\w`` hold the ASCII members ``regex`` gives them (U+001C to U+001F not spaces).
+_CLASS_ESCAPE = re.compile(r"\\[pP]\{[^}]*\}")
+
+_ASCII = tuple(map(chr, range(128)))
+
+# Where each ASCII character sits in the probe the ASCII splitter must split as ``regex`` does.
+_ASCII_CONTEXTS = ("{c}", "a{c}", "{c} ", "A{c}b", "'{c}", "{c}'S", "\n{c}  x", "1{c}.", " {c}{c}", "{c}\r\n")
+
 # The two characters the cut analysis tells apart: the space it cuts before, and any non-whitespace character.
 _SPACE, _NON_SPACE = "space", "non-space"
 
@@ -213,6 +222,50 @@ def _verify_cut_safe(pattern: str) -> None:
         raise _UnsupportedPattern("a match can be empty or run from a non-space into a space")
 
 
+def _ascii_classes(pattern: str) -> str:
+    """``pattern`` with each class escape (:data:`_CLASS_ESCAPE`) spelled out as the ASCII characters ``regex`` matches
+    with it: its members inside a set, a set of them alone. One that holds none is spelled U+0080, which no ASCII text
+    holds, so no set is left empty."""
+    out, position, in_set = [], 0, False
+    while position < len(pattern):
+        escape = _CLASS_ESCAPE.match(pattern, position)
+        if escape:
+            held = "".join(re.escape(char) for char in _ASCII if regex.fullmatch(escape.group(), char))
+            held = held or "\\x80"
+            out.append(held if in_set else f"[{held}]")
+            position = escape.end()
+            continue
+        char = pattern[position]
+        if char == "\\":
+            out.append(pattern[position : position + 2])
+            position += 2
+            continue
+        out.append(char)
+        position += 1
+        if char == "[" and not in_set:
+            in_set = True
+            # A ``]`` first in a set, after any ``^``, is a member.
+            for literal in ("^", "]"):
+                if pattern.startswith(literal, position):
+                    out.append(literal)
+                    position += 1
+        elif char == "]" and in_set:
+            in_set = False
+    return "".join(out)
+
+
+def _ascii_splitter(pattern: str, splitter: regex.Pattern) -> re.Pattern | None:
+    """``pattern`` for the stdlib engine, whose call costs less, on ASCII text (:func:`_ascii_classes`); None when it
+    does not compile or splits a probe of every ASCII character in :data:`_ASCII_CONTEXTS` otherwise than ``regex``."""
+    try:
+        ascii_splitter = re.compile(_ascii_classes(pattern), re.ASCII)
+    except re.error as exc:
+        logger.debug("Raw-text chunk cache splits ASCII chunks with regex: the stdlib refuses the pattern (%s)", exc)
+        return None
+    probe = "".join(context.format(c=char) for char in _ASCII for context in _ASCII_CONTEXTS)
+    return ascii_splitter if ascii_splitter.findall(probe) == splitter.findall(probe) else None
+
+
 def _split_pattern(backend: Tokenizer) -> str | None:
     """The regex of a ``Split`` (isolated) then ``ByteLevel`` (no regex, no prefix space) pre-tokenizer, else None."""
     if backend.normalizer is not None or backend.pre_tokenizer is None:
@@ -244,8 +297,13 @@ def _is_plain_bpe(model: Any) -> bool:
     )
 
 
+def int32_ids(ids) -> bytes:
+    """Token ids as native-order int32 bytes, the form this module's encodings take."""
+    return array.array("i", ids).tobytes()
+
+
 class _PieceIds(dict):
-    """A pre-token's ids: its UTF-8 bytes through ByteLevel's map, then the BPE model."""
+    """A pre-token's ids as :func:`int32_ids` bytes: its UTF-8 bytes through ByteLevel's map, then the BPE model."""
 
     def __init__(self, model: models.BPE):
         super().__init__()
@@ -253,29 +311,25 @@ class _PieceIds(dict):
         # A model that ignores merges returns a word its vocabulary holds as that one token.
         self._whole_word = model.token_to_id if model.ignore_merges else None
 
-    def __missing__(self, piece: str) -> tuple[int, ...]:
+    def __missing__(self, piece: str) -> bytes:
         word = piece.encode("utf-8").decode("latin-1").translate(_BYTE_LEVEL)
         whole = self._whole_word(word) if self._whole_word is not None else None
-        ids = (whole,) if whole is not None else tuple(token.id for token in self._model.tokenize(word))
+        ids = int32_ids((whole,) if whole is not None else [token.id for token in self._model.tokenize(word)])
         if len(self) >= _CACHE_LIMIT:
             self.clear()
         self[piece] = ids
         return ids
 
 
-def int32_ids(ids) -> bytes:
-    """Token ids as native-order int32 bytes, the form this module's encodings take."""
-    return array.array("i", ids).tobytes()
-
-
 class _ChunkIds(dict):
     """A chunk's ids as :func:`int32_ids` bytes, keyed by the chunk less ``prefix``, from the isolated split of the
-    chunk alone; a chunk the split cannot vouch for is never cached, so every text holding it encodes through the
-    backend."""
+    chunk alone, an ASCII chunk's by ``ascii_splitter`` where there is one; a chunk the split cannot vouch for is never
+    cached, so every text holding it encodes through the backend."""
 
-    def __init__(self, splitter: regex.Pattern, piece_ids: _PieceIds, prefix: str):
+    def __init__(self, splitter: regex.Pattern, ascii_splitter: re.Pattern | None, piece_ids: _PieceIds, prefix: str):
         super().__init__()
         self._splitter = splitter
+        self._ascii_findall = (ascii_splitter or splitter).findall
         self._piece_ids = piece_ids
         self._prefix = prefix
 
@@ -297,17 +351,20 @@ class _ChunkIds(dict):
             pieces.append(chunk[position:])
         return pieces
 
-    def __missing__(self, key: str) -> tuple[int, ...]:
+    def __missing__(self, key: str) -> bytes:
         chunk = self._prefix + key
-        # A character this interpreter's Unicode tables leave unassigned may be classed otherwise by the backend's
-        # regex engine.
-        if not chunk.isascii() and any(unicodedata.category(char) == "Cn" for char in chunk):
-            raise _BackendOnly
-        pieces = self._splitter.findall(chunk)
+        if chunk.isascii():
+            pieces = self._ascii_findall(chunk)
+        else:
+            # A character this interpreter's Unicode tables leave unassigned may be classed otherwise by the
+            # backend's regex engine.
+            if any(unicodedata.category(char) == "Cn" for char in chunk):
+                raise _BackendOnly
+            pieces = self._splitter.findall(chunk)
         # Matches covering the whole chunk leave no unmatched run, so they are the isolated split.
         if sum(map(len, pieces)) != len(chunk):
             pieces = self._pieces(chunk)
-        ids = int32_ids(itertools.chain.from_iterable(map(self._piece_ids.__getitem__, pieces)))
+        ids = b"".join(map(self._piece_ids.__getitem__, pieces))
         if len(self) >= _CACHE_LIMIT:
             self.clear()
         self[key] = ids
@@ -329,9 +386,10 @@ class ChunkCachedBpe:
         # cut.
         self._added_tokens = re.compile("|".join(map(re.escape, extracted))) if extracted else None
         splitter, piece_ids = regex.compile(pattern), _PieceIds(backend.model)
-        self._chunk_ids = _ChunkIds(splitter, piece_ids, "").__getitem__
+        ascii_splitter = _ascii_splitter(pattern, splitter)
+        self._chunk_ids = _ChunkIds(splitter, ascii_splitter, piece_ids, "").__getitem__
         # Chunks after a space, keyed without it, for the texts ``str.split(" ")`` cuts.
-        self._spaced_chunk_ids = _ChunkIds(splitter, piece_ids, " ").__getitem__
+        self._spaced_chunk_ids = _ChunkIds(splitter, ascii_splitter, piece_ids, " ").__getitem__
 
     def encode(self, texts: list[str]) -> list[bytes]:
         chunk_ids, spaced_chunk_ids = self._chunk_ids, self._spaced_chunk_ids
