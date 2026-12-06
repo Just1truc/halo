@@ -2,8 +2,10 @@
 chunks at the spaces the Python cut takes, and gives the backend's ids; a host it cannot compile on, or a pattern its
 program cannot run, leaves the encoder in Python with the same ids."""
 
+import itertools
 import logging
 import random
+import unicodedata
 
 import pytest
 import regex
@@ -133,7 +135,7 @@ def _trained(pattern: str, ignore_merges: bool) -> PreTrainedTokenizerFast:
 
 def _native(tokenizer: PreTrainedTokenizerFast, pattern: str):
     return build_native_chunk_bpe(
-        chunk_cached_bpe._ascii_classes(pattern),
+        pattern,
         tokenizer.backend_tokenizer,
         chunk_cached_bpe._BYTE_LEVEL,
         chunk_cached_bpe._WHITESPACE,
@@ -176,6 +178,42 @@ def test_the_program_splits_ascii_text_as_regex_does(pattern):
             expected.append((expected[-1] if expected else 0) + len(piece))
         covered = (expected[-1] if expected else 0) == len(text)
         assert native.split(text.encode()) == (expected if covered else None), repr(text)
+
+
+@pytest.mark.parametrize("pattern", [_O200K, _CL100K], ids=["o200k", "cl100k"])
+def test_the_program_splits_every_assigned_character_as_regex_does(pattern):
+    """A character past ASCII runs in C once learned; the split must then be ``regex``'s around every assigned one,
+    in contexts that reach each branch: letters of either case, marks, digits, apostrophes, spaces and newlines."""
+    native = _native(_trained(_O200K, True), pattern)
+    assigned = [
+        chr(code)
+        for code in range(0x80, 0x110000)
+        if not 0xD800 <= code <= 0xDFFF and unicodedata.category(chr(code)) != "Cn"
+    ]
+    native.learn("".join(assigned))
+    splitter = regex.compile(pattern)
+    contexts = ("{c}", "a{c}", "{c} ", "A{c}b", "'{c}", "{c}'S", "\n{c}  x", "1{c}.", " {c}{c}")
+    for char in assigned:
+        for context in contexts:
+            text = context.format(c=char)
+            ends = list(itertools.accumulate(len(piece.encode()) for piece in splitter.findall(text)))
+            assert native.split(text.encode()) == ends, repr(text)
+
+
+def test_an_unlearned_character_leaves_its_chunk_to_python():
+    native = _native(_trained(_O200K, True), _O200K)
+    assert native.split("café".encode()) is None
+    native.learn("é")
+    assert native.split("café".encode()) == [5]
+
+
+def test_encoding_a_text_teaches_the_encoder_its_characters():
+    """A non-ASCII chunk goes to Python once; its characters are then learned, so a new chunk of them stays in C."""
+    tokenizer = _trained(_O200K, True)
+    encoder = find_chunk_cached_bpe(tokenizer)
+    assert encoder._native.split("naïf".encode()) is None
+    assert encoder.encode(["un café naïve"]) == _backend_ids(tokenizer, ["un café naïve"])
+    assert encoder._native.split("naïf".encode()) == [5]
 
 
 @pytest.mark.parametrize("ignore_merges", [False, True])

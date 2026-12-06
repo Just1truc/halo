@@ -1,7 +1,8 @@
 // The chunk-cached encoder of halo/data/pipeline/chunk_cached_bpe.py in C, compiled when a map first encodes with it
-// (native_chunk_bpe.py). It cuts each text into chunks, reads cached chunk ids, and splits an ASCII chunk it has not
-// seen with a backtracking program compiled from the pre-tokenizer's regex, then runs the BPE model on each new piece.
-// A chunk it cannot encode is left out of a text's ids and handed back with its position, for Python to fill in.
+// (native_chunk_bpe.py). It cuts each text into chunks, reads cached chunk ids, and splits a chunk it has not seen with
+// a backtracking program compiled from the pre-tokenizer's regex, then runs the BPE model on each new piece. Classes
+// hold ASCII characters as masks and other characters as Python teaches them; a chunk holding one it has not been
+// taught, or that the program leaves unsplit, is left out of a text's ids and handed back with its position.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -84,6 +85,15 @@ static int table_grow(table_t *t) {
     return 0;
 }
 
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDULL;
+    x ^= x >> 33;
+    x *= 0xC4CEB9FE1A85EC53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
 static int reserve(void **buffer, size_t *cap, size_t need, size_t unit) {
     if (need <= *cap) return 0;
     size_t grown = *cap;
@@ -118,9 +128,10 @@ static slot_t *table_put(table_t *t, const char *k, size_t n, const int32_t *ids
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The pre-tokenizer regex on ASCII text: a backtracking program whose instructions are (op, a, b) triples.
-// CLASS k: the next byte is in class k. SPLIT a b: run a, and b on failure. JMP a. MATCH. LOOKNOT k: the next byte is
-// absent or outside class k. LOOK k: the next byte is in class k. Classes are 128-bit masks over ASCII.
+// The pre-tokenizer regex on UTF-8 text: a backtracking program whose instructions are (op, a, b) triples.
+// CLASS k: the next character is in class k. SPLIT a b: run a, and b on failure. JMP a. MATCH. LOOKNOT k: the next
+// character is absent or outside class k. LOOK k: the next character is in class k. An ASCII character's classes are
+// 128-bit masks; any other character's are one 64-bit mask per character, learned from Python.
 
 enum { OP_CLASS, OP_SPLIT, OP_JMP, OP_MATCH, OP_LOOKNOT, OP_LOOK };
 
@@ -128,10 +139,20 @@ enum { OP_CLASS, OP_SPLIT, OP_JMP, OP_MATCH, OP_LOOKNOT, OP_LOOK };
 #define MAX_PIECES 512
 #define MAX_PIECE_BYTES 512
 
+// A program step that met a character no class mask holds yet.
+#define UNKNOWN_CHARACTER (-3)
+
+typedef struct {
+    uint32_t cp;  // 0 marks an empty slot: NUL is ASCII and never stored
+    uint64_t mask;
+} char_classes_t;
+
 typedef struct {
     table_t chunks, pieces, vocab;
     int32_t *code;
     uint64_t *classes;
+    char_classes_t *chars;
+    size_t chars_cap, chars_used;
     int32_t *backtrack;
     size_t backtrack_cap;
     int32_t *scratch;
@@ -148,22 +169,58 @@ typedef struct {
     uint64_t ascii_spaces[2];
 } encoder_t;
 
-static int in_class(const encoder_t *e, int32_t k, unsigned char c) {
-    return c < 128 && ((e->classes[2 * k + (c >> 6)] >> (c & 63)) & 1);
+// The code point at s[p] of valid UTF-8, and its width in bytes.
+static uint32_t decode(const unsigned char *s, size_t p, size_t *width) {
+    unsigned char c = s[p];
+    if (c < 0x80) {
+        *width = 1;
+        return c;
+    }
+    if (c < 0xE0) {
+        *width = 2;
+        return ((uint32_t)(c & 0x1F) << 6) | (s[p + 1] & 0x3F);
+    }
+    if (c < 0xF0) {
+        *width = 3;
+        return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[p + 1] & 0x3F) << 6) | (s[p + 2] & 0x3F);
+    }
+    *width = 4;
+    return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[p + 1] & 0x3F) << 12) | ((uint32_t)(s[p + 2] & 0x3F) << 6) |
+           (s[p + 3] & 0x3F);
 }
 
-// The end of the first match at pos, leftmost-first as the backtracking engines take it; -1 when none matches.
+static size_t char_slot(const encoder_t *e, uint32_t cp) {
+    size_t m = e->chars_cap - 1, i = mix64(cp) & m;
+    while (e->chars[i].cp && e->chars[i].cp != cp) i = (i + 1) & m;
+    return i;
+}
+
+// Whether the character at s[p] (p < n) is in class k: 1 or 0, UNKNOWN_CHARACTER when Python has not taught it.
+static int in_class(const encoder_t *e, int32_t k, const unsigned char *s, size_t p, size_t *width) {
+    uint32_t cp = decode(s, p, width);
+    if (cp < 128) return (e->classes[2 * k + (cp >> 6)] >> (cp & 63)) & 1;
+    size_t slot = char_slot(e, cp);
+    if (!e->chars[slot].cp) return UNKNOWN_CHARACTER;
+    return (e->chars[slot].mask >> k) & 1;
+}
+
+// The end of the first match at pos, leftmost-first as the backtracking engines take it; -1 when none matches,
+// UNKNOWN_CHARACTER when a step met a character no mask holds.
 static long program_match(encoder_t *e, const unsigned char *s, size_t n, size_t pos) {
-    size_t depth = 0, p = pos;
+    size_t depth = 0, p = pos, width;
     int32_t pc = 0;
+    int hit;
     for (;;) {
         const int32_t *ins = e->code + 3 * pc;
         switch (ins[0]) {
             case OP_CLASS:
-                if (p < n && in_class(e, ins[1], s[p])) {
-                    p++;
-                    pc++;
-                    continue;
+                if (p < n) {
+                    if ((hit = in_class(e, ins[1], s, p, &width)) == UNKNOWN_CHARACTER) return UNKNOWN_CHARACTER;
+                    if (hit) {
+                        p += width;
+                        pc++;
+                        continue;
+                    }
                 }
                 break;
             case OP_SPLIT:
@@ -178,13 +235,10 @@ static long program_match(encoder_t *e, const unsigned char *s, size_t n, size_t
             case OP_MATCH:
                 return (long)p;
             case OP_LOOKNOT:
-                if (!(p < n && in_class(e, ins[1], s[p]))) {
-                    pc++;
-                    continue;
-                }
-                break;
             case OP_LOOK:
-                if (p < n && in_class(e, ins[1], s[p])) {
+                hit = p < n ? in_class(e, ins[1], s, p, &width) : 0;
+                if (hit == UNKNOWN_CHARACTER) return UNKNOWN_CHARACTER;
+                if (hit == (ins[0] == OP_LOOK)) {
                     pc++;
                     continue;
                 }
@@ -196,11 +250,13 @@ static long program_match(encoder_t *e, const unsigned char *s, size_t n, size_t
     }
 }
 
-// The end of each piece of an ASCII chunk, its isolated split; -1 when a run is left unmatched or the split is long.
-static long split_ascii(encoder_t *e, const unsigned char *s, size_t n, uint32_t *ends) {
+// The end of each piece of a chunk, its isolated split; -1 when a run is left unmatched or the split is long,
+// UNKNOWN_CHARACTER when the chunk holds a character no mask holds.
+static long split_chunk(encoder_t *e, const unsigned char *s, size_t n, uint32_t *ends) {
     size_t pos = 0, k = 0;
     while (pos < n) {
         long end = program_match(e, s, n, pos);
+        if (end == UNKNOWN_CHARACTER) return UNKNOWN_CHARACTER;
         if (end <= (long)pos || k == MAX_PIECES) return -1;
         ends[k++] = (uint32_t)end;
         pos = (size_t)end;
@@ -211,15 +267,6 @@ static long split_ascii(encoder_t *e, const unsigned char *s, size_t n, uint32_t
 // ---------------------------------------------------------------------------------------------------------------
 // BPE: a word in the vocabulary is its own id when merges are ignored; otherwise the lowest-ranked adjacent pair is
 // merged, the leftmost on a tie, until no pair merges.
-
-static uint64_t mix64(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xFF51AFD7ED558CCDULL;
-    x ^= x >> 33;
-    x *= 0xC4CEB9FE1A85EC53ULL;
-    x ^= x >> 33;
-    return x;
-}
 
 static size_t merge_slot(const encoder_t *e, uint64_t key) {
     size_t m = e->merge_cap - 1, i = mix64(key) & m;
@@ -372,6 +419,7 @@ static void encoder_free(encoder_t *e) {
     table_free(&e->vocab);
     free(e->code);
     free(e->classes);
+    free(e->chars);
     free(e->spaces);
     free(e->backtrack);
     free(e->scratch);
@@ -400,7 +448,9 @@ encoder_t *ncb_new(const int32_t *code, long ncode, const uint64_t *classes, lon
     e->backtrack = malloc(e->backtrack_cap * sizeof(int32_t));
     e->scratch_cap = 1 << 12;
     e->scratch = malloc(e->scratch_cap * sizeof(int32_t));
-    if (!e->code || !e->classes || !e->spaces || !e->backtrack || !e->scratch) goto fail;
+    e->chars_cap = 1 << 12;
+    e->chars = calloc(e->chars_cap, sizeof(char_classes_t));
+    if (!e->code || !e->classes || !e->spaces || !e->backtrack || !e->scratch || !e->chars) goto fail;
     memcpy(e->code, code, (size_t)ncode * 3 * sizeof(int32_t));
     memcpy(e->classes, classes, (size_t)nclasses * 2 * sizeof(uint64_t));
     for (long i = 0; i < nspaces; i++) {
@@ -430,9 +480,31 @@ fail:
     return NULL;
 }
 
-// The piece ends of one ASCII text, as the program splits it; -1 when a run is left unmatched.
+// The piece ends of one text, as the program splits it; -1 when a run is left unmatched, UNKNOWN_CHARACTER when it
+// holds a character no mask holds.
 long ncb_split(encoder_t *e, const char *s, size_t n, uint32_t *ends) {
-    return split_ascii(e, (const unsigned char *)s, n, ends);
+    return split_chunk(e, (const unsigned char *)s, n, ends);
+}
+
+// Teaches the class masks of n characters past ASCII (bit k: in class k); -1 when memory runs out.
+int ncb_add_chars(encoder_t *e, const uint32_t *cps, const uint64_t *masks, long n) {
+    for (long i = 0; i < n; i++) {
+        if ((e->chars_used + 1) * 2 > e->chars_cap) {
+            size_t old = e->chars_cap;
+            char_classes_t *previous = e->chars, *grown = calloc(old * 2, sizeof(char_classes_t));
+            if (!grown) return -1;
+            e->chars = grown;
+            e->chars_cap = old * 2;
+            for (size_t j = 0; j < old; j++)
+                if (previous[j].cp) e->chars[char_slot(e, previous[j].cp)] = previous[j];
+            free(previous);
+        }
+        size_t slot = char_slot(e, cps[i]);
+        if (!e->chars[slot].cp) e->chars_used++;
+        e->chars[slot].cp = cps[i];
+        e->chars[slot].mask = masks[i];
+    }
+    return 0;
 }
 
 // The BPE ids of one raw-byte word, at most n of them.
@@ -450,13 +522,12 @@ int ncb_put_chunk(encoder_t *e, const char *k, size_t n, const int32_t *ids, siz
     return table_put(&e->chunks, k, n, ids, m) ? 0 : -1;
 }
 
-// A chunk's cached slot, building it from the program and the BPE when it is ASCII; NULL when Python must encode it.
-static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n, int ascii) {
+// A chunk's cached slot, building it from the program and the BPE; NULL when Python must encode it.
+static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n) {
     slot_t *s = table_find(&e->chunks, k, n, hash_bytes(k, n));
     if (s->hash) return s;
-    if (!ascii) return NULL;
     uint32_t ends[MAX_PIECES];
-    long npieces = split_ascii(e, (const unsigned char *)k, n, ends);
+    long npieces = split_chunk(e, (const unsigned char *)k, n, ends);
     if (npieces < 0 || reserve((void **)&e->scratch, &e->scratch_cap, n, sizeof(int32_t))) return NULL;
     size_t written = 0, begin = 0;
     for (long q = 0; q < npieces; q++) {
@@ -492,12 +563,12 @@ long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntex
         const unsigned char *s = (const unsigned char *)blob + base;
         size_t start = 0, i = 0;
         uint32_t previous = 0;
-        int have_previous = 0, ascii = 1;
+        int have_previous = 0;
         while (i <= n) {
             if (i == n || (s[i] == ' ' && have_previous && !is_space(e, previous))) {
                 size_t len = i - start;
                 if (len) {
-                    slot_t *slot = chunk_slot(e, blob + base + start, len, ascii);
+                    slot_t *slot = chunk_slot(e, blob + base + start, len);
                     if (!slot) {
                         if (nreq < requests_cap) {
                             uint32_t *r = requests + 4 * nreq;
@@ -514,17 +585,10 @@ long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntex
                     }
                 }
                 start = i;
-                ascii = 1;
                 if (i == n) break;
             }
-            unsigned char c = s[i];
-            size_t width = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-            if (width > 1) ascii = 0;
-            previous = width == 1   ? c
-                       : width == 2 ? ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F)
-                       : width == 3 ? ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F)
-                                    : ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
-                                          ((uint32_t)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+            size_t width;
+            previous = decode(s, i, &width);
             have_previous = 1;
             i += width;
         }

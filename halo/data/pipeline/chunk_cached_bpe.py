@@ -453,12 +453,16 @@ class ChunkCachedBpe:
             if skip[text]:
                 continue
             chunk = blob[offsets[text] + start : offsets[text] + start + length]
+            chunk_text = chunk.decode()
             try:
-                chunk_ids = self._chunk_ids(chunk.decode())
+                chunk_ids = self._chunk_ids(chunk_text)
             except _BackendOnly:
                 skip[text] = 1
                 continue
             native.put_chunk(chunk, chunk_ids)
+            # Its characters are assigned here, so the regex engines agree on them: the next chunk holding them stays
+            # in C.
+            native.learn(chunk_text)
             inserts.setdefault(text, []).append((position * 4, chunk_ids))
         for text, pieces in inserts.items():
             if skip[text]:
@@ -477,14 +481,20 @@ class ChunkCachedBpe:
 
 
 def _native_encoder(pattern: str, backend: Tokenizer) -> NativeChunkBpe | None:
-    """The C encoder for a qualifying backend, its program checked against ``regex`` on every ASCII character in
-    :data:`_ASCII_CONTEXTS`; None, warned once per reason, where the host or the pattern rules it out."""
+    """The C encoder for a qualifying backend, its program checked against ``regex`` on every ASCII character and every
+    assigned character of the probe texts, in :data:`_ASCII_CONTEXTS`; None, warned once per reason, where the host or
+    the pattern rules it out."""
     try:
-        native = build_native_chunk_bpe(_ascii_classes(pattern), backend, _BYTE_LEVEL, _WHITESPACE, _CACHE_LIMIT)
+        native = build_native_chunk_bpe(pattern, backend, _BYTE_LEVEL, _WHITESPACE, _CACHE_LIMIT)
+        probed = {char for text in _PROBE_TEXTS for char in text if unicodedata.category(char) != "Cn"}
+        native.learn("".join(probed))
         splitter = regex.compile(pattern)
-        for probe in (context.format(c=char) for char in _ASCII for context in _ASCII_CONTEXTS):
-            if native.split(probe.encode()) != list(itertools.accumulate(map(len, splitter.findall(probe)))):
-                raise NativeUnavailable(f"its regex program splits {probe!r} otherwise than regex")
+        for char in sorted(probed.union(_ASCII)):
+            for probe in (context.format(c=char) for context in _ASCII_CONTEXTS):
+                if native.split(probe.encode()) != list(
+                    itertools.accumulate(map(len, map(str.encode, splitter.findall(probe))))
+                ):
+                    raise NativeUnavailable(f"its regex program splits {probe!r} otherwise than regex")
     except NativeUnavailable as exc:
         warn_once(logger, _native_off_warned, str(exc), "Raw-text chunk cache encodes in Python: %s", exc)
         return None
