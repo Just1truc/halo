@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): gpt-oss-20b-tokenization-cpu16
 - Best-use tracks: none
 - Team lead: @Just1truc
-- Branch of the public fork that holds the final code: `tokenization` (Just1truc/halo)
+- Branch of the public fork that holds the final code: `tokenization-native` (Just1truc/halo)
 
 ## What changed and why
 
@@ -38,6 +38,12 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
   lookup, and only an unseen chunk runs the regex (through the `regex` module) and the backend's BPE model.
   A text with no space after whitespace is cut by `str.split(" ")`, which cuts at the same places, and a
   piece the vocabulary holds whole is read with `token_to_id` when the model ignores merges.
+- Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through
+  ctypes by `native_chunk_bpe.py`). The batch map compiles it with the image's `cc` in the process that forks its
+  workers, so they inherit it. The pre-tokenizer regex runs there as a backtracking program compiled from the pattern's
+  stdlib parse, each class spelled out by its ASCII members, and the BPE runs from the tokenizer's own vocabulary and
+  merges, so an ASCII chunk the cache has not seen never reaches Python. A chunk the C encoder cannot split goes back
+  to the Python cache above.
 
 The chunk cache keeps the ids exact:
 
@@ -46,20 +52,21 @@ The chunk cache keeps the ids exact:
   `encode_batch_fast`.
 - Some texts go to the backend whole: those with an added token, a run the regex leaves unmatched at a cut, or a
   character this interpreter's Unicode tables leave unassigned (the two regex engines may class it differently).
-- Probe texts must match the backend at build time, or the build raises.
+- Probe texts must match the backend at build time, or the build raises. The C encoder's program must also split
+  every ASCII character in a set of contexts as `regex` does, or the cache stays in Python.
 - A test checks that both engines split every assigned code point alike.
 - The kit's digest of every row's `input_ids` matches the base commit's.
 
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 3,914,283.3 to 20,377,117.3 text-tokens/s, a gain of 5.2058. The inputs and
+side. The tokenize stage went from 4,258,964.4 to 25,865,774.1 text-tokens/s, a gain of 6.0733. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,494.4 to 10,779.3 input rows/s, a gain of 3.0847, in the same H200 job against the same base. Its `result.json` and
+3,573.9 to 12,881.6 input rows/s, a gain of 3.6044, in the same H200 job against the same base. Its `result.json` and
 log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
@@ -71,7 +78,7 @@ python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-
 CPU only (the row pins 16 CPUs and 16 map workers); about 2 minutes from an empty root and HF cache. Run it once in a
 checkout of `base_commit` and once in this branch, each with its own `--root`: both last lines start with
 `REFERENCE_RESULT` and hold the same `batch_digests_sha256`. It installs nothing: the `regex` module the cache uses is
-already in the public image, as a dependency of transformers.
+already in the public image, as a dependency of transformers, and the C encoder compiles with the image's `gcc`.
 
 ## What it builds on
 
@@ -88,6 +95,9 @@ Nothing outside Halo and the libraries its image already holds.
   leaves the tokenizer on `encode_batch_fast`.
 - Each map worker holds its own cache, emptied when it reaches its entry limit.
 - `text_batch_size: 0` restores the per-row path, filter pass included.
+- The C encoder needs a C compiler on the host and compiles inside the measured stage. It runs ASCII chunks only: a
+  non-ASCII chunk it has not seen is encoded in Python. A host without a compiler, or a pattern with a construct its
+  program does not run, keeps the Python cache, with a one-time warning and the same ids.
 - Measured on the gpt-oss row only; the other tokenization rows were not measured.
 
 ## Acknowledgment

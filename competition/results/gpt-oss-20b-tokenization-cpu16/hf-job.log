@@ -1,10 +1,10 @@
 ==== host
-Sat Dec  5 18:49:43 UTC 2026
+Sun Dec  6 10:47:18 UTC 2026
 192
 2300000 100000
 name, driver_version
 NVIDIA H200, 595.112.13
-head cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3 base 2ffbfc15639dc288163214618e17a2e76d63c1fa
+head d4fecf5b89493b7061d9bfe17002023754b70103 base 2ffbfc15639dc288163214618e17a2e76d63c1fa
 ==== run gpt-oss-20b-tokenization-cpu16
 [compare] scratch root /tmp/halo-job/ref (from --root)
 [compare] gpt-oss-20b-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
@@ -49,36 +49,36 @@ head cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3 base 2ffbfc15639dc288163214618e17a
 [compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-2
 [compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-3
 [compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-3
-gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head cccaf2cc0642
+gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head d4fecf5b8949
 CPU only: 16 map workers on CPUs 0-15
 point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   3,914,283.3        20,377,117.3    5.206  inputs ok, batch_digests ok
-gain (geometric mean over 1 of 1 points): 5.206 (+420.6%, 1 points outside noise)
+whole sample                   4,258,964.4        25,865,774.1    6.073  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 6.073 (+507.3%, 1 points outside noise)
 [compare] wrote /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/result.json
 
 
 ==== report gpt-oss-20b-tokenization-cpu16
-gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head cccaf2cc0642
+gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head d4fecf5b8949
 CPU only: 16 map workers on CPUs 0-15
 point                   base text-tokens/s  head text-tokens/s  speedup  checks
-whole sample                   3,914,283.3        20,377,117.3    5.206  inputs ok, batch_digests ok
-gain (geometric mean over 1 of 1 points): 5.206 (+420.6%, 1 points outside noise)
+whole sample                   4,258,964.4        25,865,774.1    6.073  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 6.073 (+507.3%, 1 points outside noise)
 
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 3914283.3
-  value: 20377117.3
+  baseline: 4258964.4
+  value: 25865774.1
   conditions: 'reference row gpt-oss-20b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 5.2058 (+420.58%): the geometric mean of the speedups of
+    per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 6.0733 (+507.33%): the geometric mean of the speedups of
     the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
     inputs, batch_digests.'
   points:
   - label: whole sample
-    baseline: 3914283.3
-    value: 20377117.3
+    baseline: 4258964.4
+    value: 25865774.1
 
 ==== result.json gpt-oss-20b-tokenization-cpu16
 {
@@ -110,9 +110,9 @@ result:
  ],
  "warm_up": "run",
  "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
- "head_commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
+ "head_commit": "d4fecf5b89493b7061d9bfe17002023754b70103",
  "head": {
-  "commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
+  "commit": "d4fecf5b89493b7061d9bfe17002023754b70103",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -223,49 +223,49 @@ result:
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3914283.313563271,
+   "base_rate": 4258964.386416299,
    "base_repeats": [
-    3914283.313563271,
-    4069781.3407852096,
-    3901674.338639311
+    3932857.035552529,
+    4258964.386416299,
+    4376468.780322724
    ],
    "base_launches": [
     {
-     "tokens_per_second": 3914283.313563271,
+     "tokens_per_second": 3932857.035552529,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-1"
     },
     {
-     "tokens_per_second": 4069781.3407852096,
+     "tokens_per_second": 4258964.386416299,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-2"
     },
     {
-     "tokens_per_second": 3901674.338639311,
+     "tokens_per_second": 4376468.780322724,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 20377117.31751763,
+   "head_rate": 25865774.067624856,
    "head_repeats": [
-    20377117.31751763,
-    20385792.933263905,
-    18578686.62818258
+    26086356.45234326,
+    25455687.257507447,
+    25865774.067624856
    ],
    "head_launches": [
     {
-     "tokens_per_second": 20377117.31751763,
+     "tokens_per_second": 26086356.45234326,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-1"
     },
     {
-     "tokens_per_second": 20385792.933263905,
+     "tokens_per_second": 25455687.257507447,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-2"
     },
     {
-     "tokens_per_second": 18578686.62818258,
+     "tokens_per_second": 25865774.067624856,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.0858941413685595,
+   "noise_margin": 0.08688863367163138,
    "within_noise": false,
-   "speedup": 5.205836084196937,
+   "speedup": 6.073254369095483,
    "checks": {
     "inputs": {
      "pass": true,
@@ -305,15 +305,15 @@ result:
   }
  ],
  "verdict": {
-  "gain": 5.205836084196936,
+  "gain": 6.073254369095483,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 312.4,
- "launch_seconds": 273.0,
+ "wall_seconds": 304.8,
+ "launch_seconds": 259.8,
  "launches": 8
 }
 ==== run gpt-oss-20b-data-processing-cpu16
@@ -334,34 +334,34 @@ result:
 [compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-3
 
 
-gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head cccaf2cc0642
+gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head d4fecf5b8949
 CPU only: 16 map workers on CPUs 0-15
 point                          base rows/s         head rows/s  speedup  checks
-whole sample                       3,494.4            10,779.3    3.085  inputs ok, batch_digests ok
-gain (geometric mean over 1 of 1 points): 3.085 (+208.5%, 1 points outside noise)
+whole sample                       3,573.9            12,881.6    3.604  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 3.604 (+260.4%, 1 points outside noise)
 [compare] wrote /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/result.json
 ==== report gpt-oss-20b-data-processing-cpu16
-gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head cccaf2cc0642
+gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head d4fecf5b8949
 CPU only: 16 map workers on CPUs 0-15
 point                          base rows/s         head rows/s  speedup  checks
-whole sample                       3,494.4            10,779.3    3.085  inputs ok, batch_digests ok
-gain (geometric mean over 1 of 1 points): 3.085 (+208.5%, 1 points outside noise)
+whole sample                       3,573.9            12,881.6    3.604  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 3.604 (+260.4%, 1 points outside noise)
 
 result:
   metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
   unit: rows/s
   repeats: 3
-  baseline: 3494.4
-  value: 10779.3
+  baseline: 3573.9
+  value: 12881.6
   conditions: 'reference row gpt-oss-20b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
     workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
-    repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 3.0847 (+208.47%): the geometric mean of the speedups
+    repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 3.6044 (+260.44%): the geometric mean of the speedups
     of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
     repeat: inputs, batch_digests.'
   points:
   - label: whole sample
-    baseline: 3494.4
-    value: 10779.3
+    baseline: 3573.9
+    value: 12881.6
 
 ==== result.json gpt-oss-20b-data-processing-cpu16
 {
@@ -393,9 +393,9 @@ result:
  ],
  "warm_up": "run",
  "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
- "head_commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
+ "head_commit": "d4fecf5b89493b7061d9bfe17002023754b70103",
  "head": {
-  "commit": "cccaf2cc06420af22f7eaa2d9181a8f1ac5f8eb3",
+  "commit": "d4fecf5b89493b7061d9bfe17002023754b70103",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -506,49 +506,49 @@ result:
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 3494.4263899080966,
+   "base_rate": 3573.8536864300772,
    "base_repeats": [
-    3532.071206555524,
-    3494.4263899080966,
-    3463.2034632034633
+    3620.695897751548,
+    3573.8536864300772,
+    3514.4443663456805
    ],
    "base_launches": [
     {
-     "input_rows_per_second": 3532.071206555524,
+     "input_rows_per_second": 3620.695897751548,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 3494.4263899080966,
+     "input_rows_per_second": 3573.8536864300772,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 3463.2034632034633,
+     "input_rows_per_second": 3514.4443663456805,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-3"
     }
    ],
-   "head_rate": 10779.346771585642,
+   "head_rate": 12881.61793121216,
    "head_repeats": [
-    10743.446497636442,
-    10779.346771585642,
-    10968.520346605243
+    12934.937265554263,
+    12781.18609406953,
+    12881.61793121216
    ],
    "head_launches": [
     {
-     "input_rows_per_second": 10743.446497636442,
+     "input_rows_per_second": 12934.937265554263,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 10779.346771585642,
+     "input_rows_per_second": 12781.18609406953,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 10968.520346605243,
+     "input_rows_per_second": 12881.61793121216,
      "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-3"
     }
    ],
-   "noise_margin": 0.03941576423011839,
+   "noise_margin": 0.04180688533448621,
    "within_noise": false,
-   "speedup": 3.084725665624663,
+   "speedup": 3.604405513332475,
    "checks": {
     "inputs": {
      "pass": true,
@@ -589,27 +589,29 @@ result:
   }
  ],
  "verdict": {
-  "gain": 3.0847256656246635,
+  "gain": 3.6044055133324746,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 293.9,
- "launch_seconds": 290.8,
+ "wall_seconds": 273.9,
+ "launch_seconds": 272.1,
  "launches": 8
 }
 ==== cold run.command
-cold_seconds 79
+cold_seconds 65
 ==== ruff
 All checks passed!
-12 files already formatted
+14 files already formatted
 ==== pytest conventions + touched data tests
+  /usr/local/lib/python3.12/dist-packages/multiprocess/popen_fork.py:66: DeprecationWarning: This process (pid=6396) is multi-threaded, use of fork() may lead to deadlocks in the child.
+    self.pid = os.fork()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 =========================== short test summary info ============================
 SKIPPED [3] tests/common/tokenizers.py:47: tokenizer unsloth/gpt-oss-20b-BF16 is not in the local HF cache
 SKIPPED [4] tests/common/tokenizers.py:47: tokenizer Qwen/Qwen3-0.6B is not in the local HF cache
-928 passed, 7 skipped, 233 warnings, 4108 subtests passed in 589.94s (0:09:49)
+956 passed, 7 skipped, 233 warnings, 4112 subtests passed in 606.39s (0:10:06)
 ==== done
