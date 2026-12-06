@@ -213,6 +213,18 @@ def test_the_native_encoder_gives_the_backend_ids(
         assert encoder.encode(batch) == _backend_ids(tokenizer, batch)
 
 
+@pytest.mark.parametrize("requests_cap", [0, 2])
+def test_a_batch_with_more_chunks_for_python_than_one_call_returns_is_halved(monkeypatch, requests_cap):
+    """A batch is encoded in halves until each holds few enough non-ASCII chunks; a lone text with too many goes to
+    the backend whole."""
+    monkeypatch.setattr(native_chunk_bpe, "_REQUESTS_CAP", requests_cap)
+    tokenizer = _trained(_O200K, True)
+    encoder = find_chunk_cached_bpe(tokenizer)
+    assert encoder._native is not None
+    texts = _corpus(40, seed=6)
+    assert encoder.encode(texts) == _backend_ids(tokenizer, texts)
+
+
 def test_a_unicode_space_before_a_space_is_no_cut():
     """o200k reads U+3000, the space and the newline as one pre-token; a cut before that space would part it, which the
     merge of U+3000's last UTF-8 byte with the space shows."""

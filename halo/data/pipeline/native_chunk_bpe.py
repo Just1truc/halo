@@ -22,7 +22,7 @@ _SOURCE = Path(__file__).with_suffix(".c")
 # Seconds the compiler may take before the encoder falls back to Python.
 _COMPILE_TIMEOUT_S = 120
 
-# Chunks a scan hands back to Python per call; a batch holding more is scanned again.
+# Chunks one call hands back to Python at most; a batch with more is encoded again with the excess cached.
 _REQUESTS_CAP = 1 << 16
 
 _OP_CLASS, _OP_SPLIT, _OP_JMP, _OP_MATCH, _OP_LOOKNOT, _OP_LOOK = range(6)
@@ -227,7 +227,7 @@ def _load(process: subprocess.Popen, library: Path) -> ctypes.CDLL:
     lib.ncb_put_chunk.restype = ctypes.c_int
     lib.ncb_put_chunk.argtypes = [_P, ctypes.c_char_p, _SIZE, ctypes.c_char_p, _SIZE]
     lib.ncb_batch.restype = _LONG
-    lib.ncb_batch.argtypes = [_P, ctypes.c_char_p, _P, _LONG, _P, _P, _SIZE, _P, _P, _SIZE]
+    lib.ncb_batch.argtypes = [_P, ctypes.c_char_p, _P, _LONG, _P, _P, _SIZE, _P, _P, _SIZE, _P]
     return lib
 
 
@@ -258,7 +258,7 @@ class NativeChunkBpe:
         self._lib = lib
         self._handle = handle
         self._buffers = buffers  # kept alive for the encoder's tables, which copy them
-        self._requests = np.empty(3 * _REQUESTS_CAP, np.uint32)
+        self._requests = np.empty(4 * _REQUESTS_CAP, np.uint32)
 
     def split(self, text: bytes) -> list[int] | None:
         """The piece ends of an ASCII text as the program splits it; None when a run is left unmatched."""
@@ -275,36 +275,31 @@ class NativeChunkBpe:
         return ids[:count].tolist()
 
     def trim(self) -> None:
-        """Empties a cache past its entry limit; call before a batch's first :meth:`scan`, never between its scan and
-        its :meth:`encode`."""
+        """Empties a cache past its entry limit; call between batches."""
         self._lib.ncb_trim(self._handle)
-
-    def scan(self, blob: bytes, offsets: np.ndarray, skip: np.ndarray) -> tuple[list[list[int]], bool]:
-        """[text, start, length] of each chunk the C encoder cannot encode, at most :data:`_REQUESTS_CAP`, and whether
-        more remain past them."""
-        count = self._lib.ncb_batch(
-            self._handle, blob, offsets.ctypes.data, len(skip), skip.ctypes.data, None, 0, None,
-            self._requests.ctypes.data, _REQUESTS_CAP,
-        )  # fmt: skip
-        return self._requests[: 3 * min(count, _REQUESTS_CAP)].reshape(-1, 3).tolist(), count > _REQUESTS_CAP
 
     def put_chunk(self, chunk: bytes, ids: bytes) -> None:
         """Caches a chunk's int32 ids, encoded outside the C encoder."""
         if self._lib.ncb_put_chunk(self._handle, chunk, len(chunk), ids, len(ids) // 4):
             raise MemoryError("the C encoder could not grow its chunk cache")
 
-    def encode(self, blob: bytes, offsets: np.ndarray, skip: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Every text's int32 ids, one buffer, and each text's count (0 where ``skip`` is set). Raises when a chunk
-        :meth:`scan` reported was not :meth:`put_chunk` first."""
+    def encode(self, blob: bytes, offsets: np.ndarray, skip: np.ndarray) -> tuple[np.ndarray, np.ndarray, list | None]:
+        """Every text's int32 ids in one buffer, each text's count (0 where ``skip`` is set), and the
+        ``[text, position, start, length]`` of each chunk left for Python to encode and insert at that position in the
+        text's ids; None for the last when there are more than :data:`_REQUESTS_CAP`."""
         ids = np.empty(len(blob) + 1, np.int32)
         lengths = np.zeros(len(skip), np.int64)
+        count = np.zeros(1, np.int64)
         total = self._lib.ncb_batch(
             self._handle, blob, offsets.ctypes.data, len(skip), skip.ctypes.data, ids.ctypes.data, len(ids),
-            lengths.ctypes.data, None, 0,
+            lengths.ctypes.data, self._requests.ctypes.data, _REQUESTS_CAP, count.ctypes.data,
         )  # fmt: skip
         if total < 0:
-            raise RuntimeError(f"the C encoder met a chunk it had no ids for ({total}): scan and put it first")
-        return ids[:total], lengths
+            raise RuntimeError("the C encoder wrote more ids than the text has bytes")
+        requests = int(count[0])
+        if requests > _REQUESTS_CAP:
+            return ids[:total], lengths, None
+        return ids[:total], lengths, self._requests[: 4 * requests].reshape(-1, 4).tolist()
 
 
 def build_native_chunk_bpe(

@@ -1,7 +1,7 @@
 // The chunk-cached encoder of halo/data/pipeline/chunk_cached_bpe.py in C, compiled when a map first encodes with it
 // (native_chunk_bpe.py). It cuts each text into chunks, reads cached chunk ids, and splits an ASCII chunk it has not
 // seen with a backtracking program compiled from the pre-tokenizer's regex, then runs the BPE model on each new piece.
-// A chunk it cannot encode is handed back to Python by the scan, which caches its ids before the encode.
+// A chunk it cannot encode is left out of a text's ids and handed back with its position, for Python to fill in.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -9,7 +9,7 @@
 
 // ---------------------------------------------------------------------------------------------------------------
 // A map from byte strings to int32 id runs, with open addressing; ncb_trim empties it past its entry limit, between
-// batches only, so a chunk Python puts during a batch's scan is still there for its encode.
+// batches only.
 
 typedef struct {
     uint64_t hash;
@@ -476,16 +476,17 @@ static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n, int ascii) {
 }
 
 // One pass over texts, a UTF-8 blob cut at offsets[ntexts + 1], cutting each before every space that follows a
-// non-space; a text with skip set is passed over. With out NULL it records a (text, start, length) triple in
-// requests for each chunk Python must encode and returns their count; otherwise it writes the ids to out and each
-// text's count to lengths, and returns the total, -1 when a chunk is still missing, -2 when out is full.
+// non-space; a text with skip set is passed over. It writes each text's ids to out and their count to lengths, and
+// for each chunk Python must encode records a (text, position in the text's ids, start, length) quadruple in
+// requests, its ids left out; *nrequests gets their count, which may pass requests_cap. Returns the ids written, -2
+// when out is full.
 long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntexts, const uint8_t *skip, int32_t *out,
-               size_t out_cap, int64_t *lengths, uint32_t *requests, size_t requests_cap) {
-    size_t written = 0, nrequests = 0;
+               size_t out_cap, int64_t *lengths, uint32_t *requests, size_t requests_cap, int64_t *nrequests) {
+    size_t written = 0, nreq = 0;
     for (long t = 0; t < ntexts; t++) {
         size_t base = (size_t)offsets[t], n = (size_t)(offsets[t + 1] - offsets[t]), before = written;
         if (skip[t]) {
-            if (out) lengths[t] = 0;
+            lengths[t] = 0;
             continue;
         }
         const unsigned char *s = (const unsigned char *)blob + base;
@@ -498,14 +499,15 @@ long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntex
                 if (len) {
                     slot_t *slot = chunk_slot(e, blob + base + start, len, ascii);
                     if (!slot) {
-                        if (out) return -1;
-                        if (nrequests < requests_cap) {
-                            requests[3 * nrequests] = (uint32_t)t;
-                            requests[3 * nrequests + 1] = (uint32_t)start;
-                            requests[3 * nrequests + 2] = (uint32_t)len;
+                        if (nreq < requests_cap) {
+                            uint32_t *r = requests + 4 * nreq;
+                            r[0] = (uint32_t)t;
+                            r[1] = (uint32_t)(written - before);
+                            r[2] = (uint32_t)start;
+                            r[3] = (uint32_t)len;
                         }
-                        nrequests++;
-                    } else if (out) {
+                        nreq++;
+                    } else {
                         if (written + slot->ids_len > out_cap) return -2;
                         memcpy(out + written, e->chunks.ids + slot->ids_off, slot->ids_len * sizeof(int32_t));
                         written += slot->ids_len;
@@ -526,7 +528,8 @@ long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntex
             have_previous = 1;
             i += width;
         }
-        if (out) lengths[t] = (int64_t)(written - before);
+        lengths[t] = (int64_t)(written - before);
     }
-    return out ? (long)written : (long)nrequests;
+    *nrequests = (int64_t)nreq;
+    return (long)written;
 }

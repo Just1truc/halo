@@ -440,20 +440,34 @@ class ChunkCachedBpe:
         np.cumsum(np.fromiter(map(len, raws), np.int64, len(raws)), out=offsets[1:])
         blob = b"".join(raws)
         native.trim()
-        more = True
-        while more:
-            requests, more = native.scan(blob, offsets, skip)
-            for text, start, length in requests:
-                if skip[text]:
-                    continue
-                chunk = blob[offsets[text] + start : offsets[text] + start + length]
-                try:
-                    native.put_chunk(chunk, self._chunk_ids(chunk.decode()))
-                except _BackendOnly:
-                    skip[text] = 1
-        ids, lengths = native.encode(blob, offsets, skip)
+        ids, lengths, requests = native.encode(blob, offsets, skip)
+        if requests is None:  # more chunks for Python than one call returns: halve the batch
+            if len(texts) == 1:
+                return [int32_ids(self._backend.encode(texts[0], add_special_tokens=False).ids)]
+            half = len(texts) // 2
+            return self._encode_natively(texts[:half]) + self._encode_natively(texts[half:])
         ends = np.cumsum(lengths).tolist()
         encoded = [ids[end - length : end].tobytes() for end, length in zip(ends, lengths.tolist(), strict=True)]
+        inserts: dict[int, list[tuple[int, bytes]]] = {}
+        for text, position, start, length in requests:
+            if skip[text]:
+                continue
+            chunk = blob[offsets[text] + start : offsets[text] + start + length]
+            try:
+                chunk_ids = self._chunk_ids(chunk.decode())
+            except _BackendOnly:
+                skip[text] = 1
+                continue
+            native.put_chunk(chunk, chunk_ids)
+            inserts.setdefault(text, []).append((position * 4, chunk_ids))
+        for text, pieces in inserts.items():
+            if skip[text]:
+                continue
+            own, parts, at = encoded[text], [], 0
+            for position, chunk_ids in pieces:
+                parts += [own[at:position], chunk_ids]
+                at = position
+            encoded[text] = b"".join(parts) + own[at:]
         refused = np.flatnonzero(skip).tolist()
         if refused:
             backend_ids = self._backend.encode_batch_fast([texts[i] for i in refused], add_special_tokens=False)
