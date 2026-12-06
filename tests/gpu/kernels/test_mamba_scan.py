@@ -2,8 +2,6 @@
 """The Triton Mamba-2 scan against upstream's eager ``mamba2_chunk_scan`` at fp32: the output and every input's gradient,
 the per-head ``D``, ``A`` and ``dt_bias`` included, at head counts equal to and unlike the head width."""
 
-import math
-
 import torch
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 
@@ -21,13 +19,6 @@ FP32_SCAN = 1e-2
 SHAPES = ((64, 64, 8, 128, 1024), (128, 64, 8, 128, 1024))
 
 
-def _mamba2_dt_bias(heads: int, g: torch.Generator) -> torch.Tensor:
-    """Mamba-2's initialization: softplus(dt_bias) log-uniform in [1e-3, 1e-1]. Normal-drawn A and dt decay by up to
-    e^-9 a token, where the chunk cumsum the kernel differences loses fp32's digits and no trained layer runs."""
-    dt = torch.empty(heads, device="cuda").uniform_(math.log(1e-3), math.log(1e-1), generator=g).exp()
-    return dt + torch.log(-torch.expm1(-dt))
-
-
 def _check_matches_upstream(heads: int, width: int, groups: int, state: int, tokens: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(heads)
 
@@ -36,12 +27,12 @@ def _check_matches_upstream(heads: int, width: int, groups: int, state: int, tok
 
     inputs = {
         "hidden_states": draw(1, tokens, heads, width),
-        "dt": 0.1 * draw(1, tokens, heads),
-        "A": -torch.empty(heads, device="cuda").uniform_(0.0, math.log(16.0), generator=g).exp(),
+        "dt": draw(1, tokens, heads),
+        "A": -draw(heads).abs(),
         "B": draw(1, tokens, groups, state),
         "C": draw(1, tokens, groups, state),
         "D": draw(heads),
-        "dt_bias": _mamba2_dt_bias(heads, g),
+        "dt_bias": draw(heads),
     }
     results = []
     for kernel in (False, True):

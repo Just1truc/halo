@@ -401,132 +401,21 @@ def _bwd_statepass_kernel(
 
 
 @triton.jit
-def _rounded(value, DT: tl.constexpr):
-    """``value`` rounded to the step input's dtype and back, as an eager op on that dtype stores it."""
-    return value.to(DT).to(tl.float32)
-
-
-@triton.jit
-def _discretize(dt, bias, DT: tl.constexpr):
-    """``dt + dt_bias`` as eager torch adds them in ``dt``'s dtype."""
-    return _rounded(dt.to(tl.float32) + bias.to(DT).to(tl.float32), DT)
-
-
-@triton.jit
-def _prepare_kernel(
-    DTp,
-    DTBp,
-    Ap,
-    HIDp,
-    Bp,
-    Cp,
-    DTPp,
-    ADTp,
-    Xp,
-    HDp,
-    BMp,
-    CMp,
-    lo,
-    hi,
-    dt_sb,
-    dt_sl,
-    hid_sb,
-    hid_sl,
-    b_sb,
-    b_sl,
-    c_sb,
-    c_sl,
-    SEQ: tl.constexpr,
-    CHUNK: tl.constexpr,
-    H: tl.constexpr,
-    P: tl.constexpr,
-    GN: tl.constexpr,
-    SOFTPLUS: tl.constexpr,
-):
-    """One token of the discretization in one pass: ``dtp`` (eager torch's dtype roundings and softplus), ``A·dtp``
-    in the chunk-transposed layout the cumsum reads, and the fp32 ``X``, ``Hd``, ``B`` and ``C``."""
-    row = tl.program_id(0)
-    bi = row // SEQ
-    t = row % SEQ
-    DT: tl.constexpr = DTp.dtype.element_ty
-    oh = tl.arange(0, H)
-    v = _discretize(tl.load(DTp + bi * dt_sb + t * dt_sl + oh), tl.load(DTBp + oh), DT)
-    if SOFTPLUS:
-        v = _rounded(tl.where(v > 20.0, v, libdevice.log1p(libdevice.exp(v))), DT)
-    v = _rounded(tl.minimum(tl.maximum(v, lo), hi), DT)
-    tl.store(DTPp + row * H + oh, v)
-    a = tl.load(Ap + oh).to(tl.float32)
-    cs = SEQ // CHUNK
-    tl.store(ADTp + ((bi * cs + t // CHUNK) * H + oh) * CHUNK + t % CHUNK, a * v)
-    hp = oh[:, None] * P + tl.arange(0, P)[None, :]
-    x = tl.load(HIDp + bi * hid_sb + t * hid_sl + hp).to(tl.float32)
-    tl.store(HDp + row * H * P + hp, x)
-    tl.store(Xp + row * H * P + hp, x * v[:, None])
-    og = tl.arange(0, GN)
-    tl.store(BMp + row * GN + og, tl.load(Bp + bi * b_sb + t * b_sl + og).to(tl.float32))
-    tl.store(CMp + row * GN + og, tl.load(Cp + bi * c_sb + t * c_sl + og).to(tl.float32))
-
-
-@triton.jit
-def _tail_kernel(
-    dXp,
-    Hdp,
-    DTPp,
-    Ap,
-    DYp,
-    Dp,
-    RCSp,
-    dTOTp,
-    DTp,
-    DTBp,
-    DDTPREp,
-    PAp,
-    PDp,
-    DHp,
-    dt_sb,
-    dt_sl,
-    SEQ: tl.constexpr,
-    CHUNK: tl.constexpr,
-    P: tl.constexpr,
-    H: tl.constexpr,
-):
-    """The backward tail in one pass per (token, head): ``d_adt`` read off the reversed cumsum of ``dAC`` plus
-    ``dTOT``, then ``d_dt`` through the softplus derivative, ``d_hidden``, and the products whose sums give ``d_A``
-    and ``d_D`` (summed by torch, so their order is eager torch's)."""
+def _tail_kernel(dXp, Hdp, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, P: tl.constexpr, H: tl.constexpr):
+    """The backward tail's ``dX``-consuming part in one pass: ``d_dt`` and ``d_hidden`` share the read of ``dX``."""
     row = tl.program_id(0)
     h = row % H
-    token = row // H
-    bi = token // SEQ
-    t = token % SEQ
-    chunk = bi * (SEQ // CHUNK) + t // CHUNK
     up = tl.arange(0, P)
     base = row * P
     dx = tl.load(dXp + base + up).to(tl.float32)
     hd = tl.load(Hdp + base + up).to(tl.float32)
     dtp = tl.load(DTPp + row).to(tl.float32)
     a = tl.load(Ap + h).to(tl.float32)
-    adt = tl.load(RCSp + (chunk * H + h) * CHUNK + CHUNK - 1 - t % CHUNK) + tl.load(dTOTp + chunk * H + h)
-    ddt = tl.sum(dx * hd, axis=0) + adt * a
-    DT: tl.constexpr = DTp.dtype.element_ty
-    pre = _discretize(tl.load(DTp + bi * dt_sb + t * dt_sl + h), tl.load(DTBp + h), DT)
-    tl.store(DDTPREp + row, ddt * libdevice.div_rn(1.0, 1.0 + libdevice.exp(-pre)))
-    tl.store(PAp + row, adt * dtp)
+    adt = tl.load(ADP + row).to(tl.float32)
+    tl.store(DDTp + row, tl.sum(dx * hd, axis=0) + adt * a)
     d = tl.load(Dp + h).to(tl.float32)
     dy = tl.load(DYp + base + up).to(tl.float32)
     tl.store(DHp + base + up, (dx * dtp + d * dy).to(DHp.dtype.element_ty))
-    tl.store(PDp + base + up, dy * hd)
-
-
-def _is_pow2(n: int) -> bool:
-    return n > 0 and n & (n - 1) == 0
-
-
-def _token_rows(tensor: torch.Tensor, head: int) -> torch.Tensor:
-    """``tensor`` with each token's trailing ``[heads, head]`` block dense, the layout the per-token kernels index by
-    batch and token stride; copied only when it is not."""
-    if tensor.stride(-1) == 1 and (tensor.dim() < 4 or tensor.stride(-2) == head):
-        return tensor
-    return tensor.contiguous()
 
 
 def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
@@ -535,49 +424,6 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     G = B.shape[2]
     N = B.shape[3]
     Cs = L // chunk_size
-    dev = hidden.device
-    if _is_pow2(H) and _is_pow2(P) and _is_pow2(G * N):
-        dt, hidden, B, C = _token_rows(dt, 1), _token_rows(hidden, P), _token_rows(B, N), _token_rows(C, N)
-        dtp = torch.empty((b, L, H), dtype=torch.float32, device=dev)
-        adt = torch.empty((b, Cs, H, chunk_size), dtype=torch.float32, device=dev)
-        X = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=dev)
-        Hd = torch.empty_like(X)
-        Bm = torch.empty((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
-        Cm = torch.empty_like(Bm)
-        _prepare_kernel[(b * L,)](
-            dt,
-            dt_bias,
-            A,
-            hidden,
-            B,
-            C,
-            dtp,
-            adt,
-            X,
-            Hd,
-            Bm,
-            Cm,
-            float(dt_limit[0]),
-            float(dt_limit[1]),
-            dt.stride(0),
-            dt.stride(1),
-            hidden.stride(0),
-            hidden.stride(1),
-            B.stride(0),
-            B.stride(1),
-            C.stride(0),
-            C.stride(1),
-            SEQ=L,
-            CHUNK=chunk_size,
-            H=H,
-            P=P,
-            GN=G * N,
-            SOFTPLUS=dt_softplus,
-            num_warps=_WARPS,
-        )
-        # torch's cumsum, so the decay's summation order is eager torch's.
-        AC = adt.cumsum(-1)
-        return b, H, P, G, N, Cs, dtp, AC, AC[..., -1].contiguous(), X, Hd, Bm, Cm
     dtp = dt + dt_bias.to(dt.dtype)
     if dt_softplus:
         dtp = F.softplus(dtp)
@@ -701,16 +547,11 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     bn = _BN_STATE if N % _BN_STATE == 0 else N
     DY = dout.float().reshape(b, Cs, chunk_size, H, P).contiguous()
 
-    # Every atomic accumulator from one zero fill.
-    dX, dC, dB, dAC, dTOT, dst = _zeros(
-        dev,
-        X.shape,
-        (b, Cs, chunk_size, G, N),
-        (b, Cs, chunk_size, G, N),
-        (b, Cs, H, chunk_size),
-        (b, Cs, H),
-        ST.shape,
-    )
+    dX = torch.zeros_like(X)
+    dC = torch.zeros((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
+    dB = torch.zeros((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
+    dAC = torch.zeros((b, Cs, H, chunk_size), dtype=torch.float32, device=dev)
+    dTOT = torch.zeros((b, Cs, H), dtype=torch.float32, device=dev)
     dstart = torch.empty_like(ST)
 
     _bwd_off_kernel[(b * Cs, H)](
@@ -734,6 +575,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
         num_warps=_WARPS,
         num_stages=_STAGES,
     )
+    dst = torch.zeros_like(ST)
     _bwd_statepass_kernel[(b * H, (P // bp) * (N // bn))](
         dstart, ST, start, TOT, dst, dTOT, Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn, num_warps=_WARPS
     )
@@ -784,57 +626,28 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
         num_stages=_STAGES,
     )
 
-    # torch's cumsum of the flipped dAC; the tail reads it back to front and adds dTOT, as flip-cumsum-flip-add does.
-    reversed_cumsum = dAC.flip(-1).cumsum(-1)
-    dt_rows = _token_rows(dt, 1)
-    d_dtpre = torch.empty((b, Cs * chunk_size, H), dtype=torch.float32, device=dev)
-    a_terms = torch.empty((b, Cs, chunk_size, H), dtype=torch.float32, device=dev)
-    d_terms = torch.empty_like(X)
+    d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
+    d_adt_lh = d_adt.permute(0, 1, 3, 2).contiguous()
+    d_dt_lh = torch.empty(b, Cs, chunk_size, H, dtype=torch.float32, device=dev)
     # In the input's dtype: one round-to-nearest-even store is the cast autograd would apply to an fp32 gradient.
     d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=hidden.dtype, device=dev)
     _tail_kernel[(b * Cs * chunk_size * H,)](
-        dX,
-        Hd,
-        dtp,
-        A,
-        DY,
-        D,
-        reversed_cumsum,
-        dTOT,
-        dt_rows,
-        dt_bias,
-        d_dtpre,
-        a_terms,
-        d_terms,
-        d_hidden,
-        dt_rows.stride(0),
-        dt_rows.stride(1),
-        SEQ=Cs * chunk_size,
-        CHUNK=chunk_size,
-        P=P,
-        H=H,
+        dX, Hd, dtp.reshape(b, Cs, chunk_size, H).contiguous(), A, DY, D, d_adt_lh, d_dt_lh, d_hidden, P=P, H=H
     )
+    d_dt = d_dt_lh.reshape(b, -1, H)
+    d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
+    d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())
+    d_hidden = d_hidden.reshape(b, -1, H, P)
+    d_D = (DY * Hd).sum(dim=(0, 1, 2, 4))
     return (
-        d_hidden.reshape(b, -1, H, P),
-        d_dtpre,
-        a_terms.sum(dim=(0, 1, 2)),
+        d_hidden,
+        d_dtpre.reshape(b, -1, H),
+        d_A,
         dB.reshape(b, -1, G, N),
         dC.reshape(b, -1, G, N),
-        d_terms.sum(dim=(0, 1, 2, 4)),
+        d_D,
         d_dtpre.sum(dim=(0, 1)),
     )
-
-
-def _zeros(device: torch.device, *shapes) -> list[torch.Tensor]:
-    """Zero-filled fp32 tensors of ``shapes`` carved from one allocation, each 16-byte aligned."""
-    sizes = [torch.Size(shape).numel() for shape in shapes]
-    padded = [-(-size // 4) * 4 for size in sizes]
-    flat = torch.zeros(sum(padded), dtype=torch.float32, device=device)
-    out, offset = [], 0
-    for shape, size, step in zip(shapes, sizes, padded, strict=True):
-        out.append(flat[offset : offset + size].view(shape))
-        offset += step
-    return out
 
 
 class SavedScan(NamedTuple):
