@@ -36,7 +36,7 @@ over. What gets sharded varies:
 | Mode | What's sharded | Note |
 |------|----------------|------|
 | No parallelism / CP | All params | CP attention coordinates the sequence split independently |
-| EP / ETP / EP+CP / EP+TP | Non-EP params only | EP modules (router + experts) excluded via `ignored_params`; with one EP group the router syncs through the EP layer's own post-accumulation grad hooks (`halo/distributed/expert_parallel/moe_layer/grad_sync.py`) and the experts through one post-backward sweep, which at `num_ep_groups > 1`, single-node shapes included, takes the router too. **Multi-group EP across nodes** (`is_deferred_dp`) additionally shards non-EP params over the EP group; `ep_size==1` MoE stays on plain world-wide FSDP. See [Multi-Node → deferred cross-replica sync](multi-node.md#deferred-cross-replica-sync) |
+| EP / ETP / EP+CP / EP+TP | Non-EP params only | EP modules (router + experts) excluded via `ignored_params`; the router, replicated and expert grads sync in one post-backward sweep (`_run_deferred_grad_sweep`), which at `num_ep_groups > 1`, single-node shapes included, also reduces across EP replicas. **Multi-group EP across nodes** (`is_deferred_dp`) additionally shards non-EP params over the EP group; `ep_size==1` MoE stays on plain world-wide FSDP. See [Multi-Node → deferred cross-replica sync](multi-node.md#deferred-cross-replica-sync) |
 | TP (DP > 1) | Per [shard group](#shard-groups), 2D `(dp, tp)` mesh | DTensor-compatible grad sync across the DP dim |
 | TP (DP == 1, pure TP) | None | Nothing to sync across DP |
 | PP (alone, or with EP / pure ETP) | The stage's params, over its rank block | As the rows above, scoped to the stage; the schedule reduces once per optimizer step ([PP + EP](pipeline-parallelism.md#pp--ep-moe)) |
@@ -262,7 +262,7 @@ FSDP-ignored and only the non-expert parameters hold it. It saves nothing at
 `gradient_accumulation_steps: 1`. Use it when the reduction is a visible share of the step (large DP
 width, slow inter-node fabric, small microbatches) and the memory is there.
 
-The in-backward EP router hooks gate on the same `sync_gradients`. The deferred EP sweep, the TP
+The EP post-backward sweep, the TP
 replicated-gradient sweep and the gradient clip run after the window's last backward, so all of them
 read the same reduced gradients as with the flag off. The flag is rejected under PP, whose schedule
 already reduces once per step, and under TP at `data_parallel_size==1`, which has no FSDP2 wrap to defer.

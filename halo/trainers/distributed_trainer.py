@@ -524,11 +524,6 @@ class DistributedTrainerMixin(
             # The loop calls this model, which may reach the EP-patched one through .forward(), running none of its
             # hooks; nested in this one's, the patched model's hook opens no second scope.
             register_forward_generation_hook(self.model)
-        # modules_to_save swaps in a router copy the ctor-time DP-sync hook never saw.
-        if find_peft_model(self.model) is not None:
-            attached = sum(module.reattach_dp_average_grad_hooks() for module in self._ep_layers())
-            if attached and is_global_main_process():
-                logger.info(f"  Re-attached EP router DP-sync hook to {attached} trainable modules_to_save params")
 
     def _configure_wrapped_model(self) -> None:
         """Everything that must follow the wrap, in order."""

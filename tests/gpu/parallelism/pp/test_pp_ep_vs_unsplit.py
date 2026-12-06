@@ -56,7 +56,9 @@ def run(ctx):
     ep_modules = named_ep_layers(stage)
     checks["stage_keeps_4_ep_layers"] = len(ep_modules) == 4
     checks["sweep_reduces_across_replicas"] = bool(trainer._ep_config.sweep_reduces_across_replicas)
-    checks["no_in_backward_ep_hooks"] = all(not m._grad_sync_hooks for _, m in ep_modules)
+    checks["no_in_backward_ep_hooks"] = not any(
+        p._post_accumulate_grad_hooks for _, m in ep_modules for p in m.parameters()
+    )
 
     gc_calls = None
     if USE_GC:

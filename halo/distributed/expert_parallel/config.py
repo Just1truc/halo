@@ -102,8 +102,9 @@ class EPConfig:
         self.sweep_reduces_across_replicas = (
             self.needs_expert_grad_sync or self.num_rank_blocks > 1
         ) and not self.experts_fsdp_managed
-        # One EP group per rank block keeps the router's in-backward average, which a reentrant recompute may
-        # fire once per nested backward harmlessly; the expert divide may not, so the sweep runs it once per step.
+        # One EP group per rank block reduces no expert grad, but its router and replicated grads still need the DP
+        # average and its experts the divide: the sweep runs both once per optimizer step, the router's as a few
+        # bucketed all-reduces off the backward's critical path.
         self.runs_post_backward_sweep = self.sweep_reduces_across_replicas or (
             not self.experts_fsdp_managed and self.has_grad_sync_peers
         )
@@ -124,12 +125,6 @@ class EPConfig:
     def has_grad_sync_peers(self) -> bool:
         """Read live, since the default process group is initialized independently of the config."""
         return has_process_group() and self.stage_world_size > 1
-
-    @property
-    def uses_backward_grad_hooks(self) -> bool:
-        """Whether the EP layer syncs its router and replicated grads with in-backward hooks, neither FSDP2 nor the
-        deferred sweep doing it. The expert grads are the sweep's either way (``runs_post_backward_sweep``)."""
-        return not self.experts_fsdp_managed and not self.sweep_reduces_across_replicas
 
     @property
     def keeps_fp32_experts(self) -> bool:

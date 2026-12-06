@@ -157,9 +157,10 @@ class GradientSyncMixin:
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
     def _run_deferred_grad_sweep(self) -> None:
-        """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
-        combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb."""
+        """COLLECTIVE, once per optimizer step: the expert divide (and cross-replica sum), and the DP average of every
+        FSDP-ignored non-expert grad. Deferred because in-backward hooks would race the EP group's DeepEP combine,
+        re-fire per microbatch (PP) or per nested backward of a reentrant recompute, and block the backward on one
+        small all-reduce per parameter."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
             return
@@ -176,15 +177,12 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide, with
+            # no collective. Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike _foreach_div_'s
+            # true divide, is the rounding single-group expert grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
-            return
-
-        if replica_group is not None:
+        elif replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
             reduce_grads_bucketed(
                 expert_grads, op=dist.ReduceOp.SUM, divisor=expert_divisor, group=replica_group, fp32=fp32
@@ -211,8 +209,8 @@ class GradientSyncMixin:
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
-        EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        EP params and, across EP groups, plain non-expert params (AVG over the DP scope), and non-expert FSDP shards
+        within the EP group (``is_deferred_dp``: replica-group AVG)."""
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
@@ -223,7 +221,12 @@ class GradientSyncMixin:
                 continue
             if id(param) in expert_ids:
                 expert_params.append(param)
-            elif id(param) in ep_ids or not isinstance(param.data, DTensor):
+            elif id(param) in ep_ids:
+                world_params.append(param)
+            elif not ep_cfg.sweep_reduces_across_replicas:
+                # One EP group: FSDP2, or the TP sync, already reduced every parameter outside the EP layers.
+                continue
+            elif not isinstance(param.data, DTensor):
                 world_params.append(param)
             elif ep_cfg.is_deferred_dp:
                 # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.

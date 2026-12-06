@@ -282,26 +282,22 @@ Hybrid sync, with one EP group:
 
 - **Non-EP parameters** reduce-scatter through FSDP2's `fully_shard` over the DP world; EP modules
   sit in `ignored_params`.
-- **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
-  `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
-  all-to-all, then `all_reduce(SUM) / world_size`. The hooks skip sync while accelerate's
-  `GradientState.sync_gradients` is False (accumulation steps). Under reentrant checkpointing a hook
-  fires once per nested backward, which the average absorbs, being linear in the gradient; a layer
-  recomputed K times pays K all-reduces of its router and shared-expert gradients.
+- **Router and replicated parameters**: computed on the local batch before all-to-all, then averaged
+  over the DP scope (the stage's rank block under PP) by the trainer's post-backward sweep
+  (`_run_deferred_grad_sweep`, from the clip or, with clipping off, the optimizer's step pre-hook) as
+  a few bucketed all-reduces, once per optimizer step. A PEFT `modules_to_save` copy of the router is
+  averaged the same way.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
-  divide by `world_size / expert_tp_size`, with no collective. It runs once per optimizer step in the
-  trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
-  the optimizer's step pre-hook), never on a hook: a reentrant recompute re-enters the backward once
-  per segment, and a divide repeated per firing would leave the earlier segments divided K times.
-  The sweep divides every accumulated expert gradient, so a bank that idles in the sync microbatch
-  after accumulating earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the
-  optimizer skips it (`EPConfig.runs_post_backward_sweep`, off only without peers or under
-  `fsdp_shard_ep1_experts`).
+  divide by `world_size / expert_tp_size`, with no collective, in the same sweep. The sweep divides
+  every accumulated expert gradient, so a bank that idles in the sync microbatch after accumulating
+  earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the optimizer skips
+  it (`EPConfig.runs_post_backward_sweep`, off only without peers or under `fsdp_shard_ep1_experts`).
 
-More than one EP group registers no hooks at all. The cross-replica `all_reduce(SUM)` those
-topologies need cannot ride a post-accumulate hook: it fires only where a gradient accumulated, so a
-rank whose dispatch delivered no tokens for a layer would leave its replicas hanging in a collective
-it never enters.
+No EP layout registers a post-accumulate hook. One would block the backward on an all-reduce per
+parameter, fire per microbatch under PP and once per nested backward of a reentrant recompute (a
+divide repeated per firing leaves earlier segments divided K times), and, with more than one EP
+group, fire only where a gradient accumulated, so a rank whose dispatch delivered no tokens for a
+layer would leave its replicas hanging in a collective it never enters.
 
 `EPConfig.sweep_reduces_across_replicas` routes every such shape, single-node included, to the
 [post-backward sweep](multi-node.md#deferred-cross-replica-sync). `ep_group_size == 1` under

@@ -92,11 +92,10 @@ class ConstructionLayout:
 
 
 CONSTRUCTION_VARIANTS = {
-    # One EP group with peers: the in-backward router hooks.
-    "in_backward_grad_sync": ConstructionLayout(2, {"ep_size": 2}),
-    # Two EP groups: the trainer's post-backward sweep syncs, so no hook may register.
-    "deferred_grad_sync": ConstructionLayout(4, {"ep_size": 2}),
-    # PEFT training a saved copy of the router, which each EP layer re-hooks.
+    # One EP group with peers, and two: the trainer's post-backward sweep syncs both, so no hook may register.
+    "one_ep_group": ConstructionLayout(2, {"ep_size": 2}),
+    "two_ep_groups": ConstructionLayout(4, {"ep_size": 2}),
+    # PEFT training a saved copy of the router.
     "modules_to_save": ConstructionLayout(2, {"ep_size": 2}, saved_router=True),
     # Pure expert TP: the shard of every expert each rank stores.
     "etp_construction": ConstructionLayout(2, {"ep_size": 1, "expert_tp_size": 2}),
@@ -274,14 +273,11 @@ def _forward_case(family: str, variant: str, *, tier: str, perturb: bool, device
 
 
 def _save_router(model: torch.nn.Module, family: str) -> torch.nn.Module:
-    """``model`` under token-mixer LoRA with each router in ``modules_to_save``, re-hooked as the trainer does."""
+    """``model`` under token-mixer LoRA with each router in ``modules_to_save``."""
     routers = [f"{path}.{layer._ROUTER_ATTR}" for path, layer in named_ep_layers(model) if layer._ROUTER_ATTR]
     targets = mixer_linear_leaves(model) or list(TINY_MOE_FAMILIES[family].attention_targets)
     torch.manual_seed(ADAPTER_SEED)
-    model = get_peft_model(model, LoraConfig(r=LORA_RANK, target_modules=targets, modules_to_save=routers))
-    for _, layer in named_ep_layers(model):
-        layer.reattach_dp_average_grad_hooks()
-    return model
+    return get_peft_model(model, LoraConfig(r=LORA_RANK, target_modules=targets, modules_to_save=routers))
 
 
 def _construction_case(family: str, variant: str, *, perturb: bool):

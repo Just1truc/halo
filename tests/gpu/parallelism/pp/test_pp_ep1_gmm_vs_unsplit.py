@@ -43,7 +43,9 @@ def run(ctx):
     checks["experts_are_stage_mesh_dtensors"] = all(
         isinstance(p, DTensor) and p.device_mesh.size() == config.stage_world_size for p in expert_params
     )
-    checks["no_grad_sync_hooks"] = all(not m._grad_sync_hooks for _, m in ep_modules)
+    checks["no_grad_sync_hooks"] = not any(
+        p._post_accumulate_grad_hooks for _, m in ep_modules for p in m.parameters()
+    )
     checks["clip_is_pp_clip"] = trainer.accelerator.clip_grad_norm_ is pp_clip_grad_norm
     checks["no_deferred_sync"] = not trainer._ep_config.sweep_reduces_across_replicas
 

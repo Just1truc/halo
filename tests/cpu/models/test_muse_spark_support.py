@@ -551,7 +551,7 @@ def test_the_bf16_layer_errs_no_more_than_the_stock_bf16_block(monkeypatch):
 class _RankZeroOfTwo(DeepEPBackend):
     """EP rank 0 of two under the real dispatch and combine autograd functions. ``receives``: every token comes here,
     its picks on the peer's experts padded with -1, and each op is the identity; otherwise the peer's experts take
-    every token, so the expert compute runs on an empty receive. The backward ops log into the hooks' list."""
+    every token, so the expert compute runs on an empty receive. The backward ops log into ``log``."""
 
     def __init__(self, dispatcher, log: list, *, receives: bool, experts_per_rank: int):
         super().__init__(dispatcher)
@@ -592,35 +592,27 @@ def deepep_autograd(monkeypatch):
 
 
 def _rank_zero_of_two(*, receives: bool, grouped: bool) -> tuple[EPMuseSparkMoELayer, list[str]]:
-    """The layer at ep2 rank 0, every parameter trainable, and the list its backward ops and DP-average hooks log to."""
+    """The layer at ep2 rank 0, every parameter trainable, and the list its backward ops log to."""
     layer = stubbed_rank_ep_layer(EPMuseSparkMoELayer, _block(), world_size=2, ep_size=2, rank=0, grouped=grouped)
     log: list[str] = []
     dispatcher = DeepEPDispatcher(single_process_ep_config(), E, LATENT)
     dispatcher._noop = False
     dispatcher.backend = _RankZeroOfTwo(dispatcher, log, receives=receives, experts_per_rank=layer.experts_per_rank)
     layer.dispatcher = dispatcher
-    names = {id(parameter): name for name, parameter in layer.named_parameters()}
-    for _, parameter in layer._dp_averaged_named_params():
-        name = names[id(parameter)]
-        parameter.register_post_accumulate_grad_hook(lambda _parameter, name=name: log.append(f"hook:{name}"))
     return layer.train(), log
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["loop", "grouped"])
-def test_a_trainable_norm_reduces_in_the_same_place_on_a_rank_that_received_no_token(deepep_autograd, grouped):
-    """Each DP-average hook runs a blocking all-reduce over the data-parallel group from inside the backward, so every
-    rank must fire them in one order against DeepEP's combine and dispatch backward: a rank firing the norm's before
-    its combine waits on peers held in that combine. The norm runs where the experts are, so an empty receive takes its
-    gradient only through the layer's zero term."""
+def test_a_trainable_norm_takes_a_gradient_on_a_rank_that_received_no_token(deepep_autograd, grouped):
+    """The norm runs where the experts are, so an empty receive takes its gradient only through the layer's zero term:
+    a zero gradient, never ``None``, so the post-backward sweep's DP average sees the same parameters on every rank,
+    and the same backward ops run in the same order as on a rank that received tokens."""
     full, full_log = _rank_zero_of_two(receives=True, grouped=grouped)
     empty, empty_log = _rank_zero_of_two(receives=False, grouped=grouped)
     for layer in (full, empty):
         layer(_tokens()).sum().backward()
 
-    assert "hook:gate.weight" in full_log and len(full_log) == len(set(full_log)), full_log
-    assert empty_log == full_log
-    ordered = ["combine_backward", "hook:experts.post_expert_norm.weight", "dispatch_backward"]
-    assert [event for event in empty_log if event in ordered] == ordered
+    assert empty_log == full_log == ["combine_backward", "dispatch_backward"], (full_log, empty_log)
     received = full.experts.post_expert_norm.weight.grad
     assert received is not None and bool(received.abs().max() > 0)
     grad = empty.experts.post_expert_norm.weight.grad
@@ -638,7 +630,7 @@ def test_a_frozen_norm_adds_no_term(deepep_autograd):
     log.clear()
     frozen.sum().backward()
     assert layer.experts.post_expert_norm.weight.grad is None
-    assert "hook:experts.post_expert_norm.weight" not in log and "combine_backward" in log
+    assert "combine_backward" in log
 
 
 def test_every_trainable_parameter_has_a_gradient_sync():
@@ -648,7 +640,7 @@ def test_every_trainable_parameter_has_a_gradient_sync():
     names = {name for name, _ in layer.replicated_named_params()}
     assert names == set(_REPLICATED) - {"gate.weight"}
     trainable = {id(parameter) for parameter in layer.parameters() if parameter.requires_grad}
-    assert layer.ep_config.uses_backward_grad_hooks, "premise: the hooks, not the sweep, own this shape"
+    assert not layer.ep_config.sweep_reduces_across_replicas, "premise: the declared params are all that is synced"
     assert layer.synced_trainable_param_ids() == trainable
 
 

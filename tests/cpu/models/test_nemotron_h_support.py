@@ -487,7 +487,7 @@ def test_every_trainable_parameter_has_a_gradient_sync():
     assert {"fc1_latent_proj.weight", "fc2_latent_proj.weight"} <= names
     assert any(name.startswith("shared_experts.") for name in names)
     trainable = {id(parameter) for parameter in layer.parameters() if parameter.requires_grad}
-    assert layer.ep_config.uses_backward_grad_hooks, "premise: the hooks, not the sweep, own this shape"
+    assert not layer.ep_config.sweep_reduces_across_replicas, "premise: the declared params are all that is synced"
     assert layer.synced_trainable_param_ids() == trainable
 
 

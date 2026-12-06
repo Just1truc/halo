@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``reject_unsynced_trainable_params``: EP modules are FSDP-ignored, so a param the grad-sync hooks miss drifts
+"""``reject_unsynced_trainable_params``: EP modules are FSDP-ignored, so a param the post-backward sweep misses drifts
 silently across DP ranks."""
 
 from __future__ import annotations
@@ -57,19 +57,18 @@ _PRE_GUARD_STEPS = (
 class _StubEPLayer(StubEPLayerBase):
     def __init__(self, rogue: bool = False, managed: bool = False):
         super().__init__()
-        # In-backward hook path unless managed.
+        # One EP group, so only declared params are synced, unless managed.
         self.ep_config = SimpleNamespace(
             fsdp_shard_ep1_experts=managed,
             ep_group_size=1 if managed else 2,
             experts_fsdp_managed=managed,
             sweep_reduces_across_replicas=False,
-            uses_backward_grad_hooks=not managed,
         )
         self.gate = nn.Linear(H, E, bias=False)  # The base's default _ROUTER_ATTR.
         self.gate_proj = nn.Parameter(torch.randn(E, H, M))
         self.down_proj = nn.Parameter(torch.randn(E, M, H))
         if rogue:
-            # A weight the family never declared, so no hook will sync it.
+            # A weight the family never declared, so the sweep will not sync it.
             self.rogue_scale = nn.Parameter(torch.randn(H))
 
 

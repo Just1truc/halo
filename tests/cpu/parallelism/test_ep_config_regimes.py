@@ -22,32 +22,32 @@ def _pp_stage_config(*, experts_fsdp_managed: bool) -> EPConfig:
         return EPConfig(ep_size=1, stage_world_size=8, nvlink_domain_size=8, experts_fsdp_managed=experts_fsdp_managed)
 
 
-def _hooked_layers(ep_config: EPConfig) -> list[bool]:
+def _hooked_params(ep_config: EPConfig) -> list[str]:
     model = tiny_family_model(TINY_MOE_FAMILIES[_FAMILY])
     apply_ep_layers(model, ep_config)
-    return [bool(layer._grad_sync_hooks) for _, layer in named_ep_layers(model)]
+    return [name for name, param in model.named_parameters() if param._post_accumulate_grad_hooks]
 
 
 def _single_group_etp_config() -> EPConfig:
-    """Its router is synced by in-backward hooks; the expert divide is the trainer's sweep either way."""
     return EPConfig(ep_size=1, expert_tp_size=2, stage_world_size=2, nvlink_domain_size=2, experts_fsdp_managed=False)
 
 
 @pytest.mark.parametrize(
-    ("job", "build", "expected"),
+    ("job", "build", "sweeps"),
     [
         (lambda: stubbed_process_groups(2, 0), _single_group_etp_config, True),
         (contextlib.nullcontext, lambda: single_process_ep_config(experts_fsdp_managed=True), False),
-        (contextlib.nullcontext, lambda: _pp_stage_config(experts_fsdp_managed=False), False),
+        (contextlib.nullcontext, lambda: _pp_stage_config(experts_fsdp_managed=False), True),
     ],
-    ids=["hooks", "fsdp-managed", "deferred"],
+    ids=["one-group", "fsdp-managed", "deferred"],
 )
-def test_backward_grad_hooks_register_exactly_where_the_config_says(job, build, expected):
+def test_no_ep_layout_syncs_in_the_backward(job, build, sweeps):
+    """A post-accumulate hook blocks the backward on one all-reduce per parameter and re-fires per nested backward of
+    a reentrant recompute; the trainer's post-backward sweep syncs every unmanaged layout instead."""
     with job():
         ep_config = build()
-        assert ep_config.uses_backward_grad_hooks is expected
-        hooked = _hooked_layers(ep_config)
-    assert hooked and all(flag is expected for flag in hooked), hooked
+        assert ep_config.runs_post_backward_sweep is sweeps
+        assert _hooked_params(ep_config) == []
 
 
 @pytest.mark.parametrize("fp32_experts", [True, False])

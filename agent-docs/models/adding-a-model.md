@@ -113,7 +113,7 @@ EP mechanics are in the [Expert Parallelism guide](../parallelism/expert-paralle
 | Experts on a latent, each expert's output normalized before its routing weight | `EPMuseSparkMoELayer` |
 | Identical to a shipped family bar a routing default or a key spelling | subclass that EP layer — `EPLagunaMoELayer(EPGlm4MoELayer)`, `EPQwen3NextMoELayer(EPQwen3_5MoELayer)`, `EPQwen4ExpMoELayer(EPQwen3NextMoELayer)` |
 
-The base (`moe_layer/layer.py`, with its compute, routing, grad-sync, expert-LoRA, gather and balancing-bias mixins) owns dispatch, compute and combine, the GC dispatch replay, the grad-sync hooks, grouped-GEMM and loop compute, fused-GLU parameter init, and `__init__` itself. That template resolves the router and the expert container off the declarations below, builds the EP state, adopts the router, then calls one hook per construction step. A family overrides a hook, never the sequence.
+The base (`moe_layer/layer.py`, with its compute, routing, expert-LoRA, gather and balancing-bias mixins) owns dispatch, compute and combine, the GC dispatch replay, grouped-GEMM and loop compute, fused-GLU parameter init, and `__init__` itself. That template resolves the router and the expert container off the declarations below, builds the EP state, adopts the router, then calls one hook per construction step. A family overrides a hook, never the sequence.
 
 `self.top_k` and the shared expert are set for you. `EPSharedExpertsMoELayerBase` supplies `forward`; a layer on `EPMoELayerBase` directly writes its own (FP32 `topk_weights`, which DeepEP requires). Either overrides whichever hooks differ:
 
@@ -214,14 +214,14 @@ No hook may allocate state sized by `world_size` either: it is invisible at 8 GP
 - `SEVERS_AUX_LOSS`: `True` when `outputs.router_logits` stays empty under EP, so the HF aux-loss path is dead (Bailing, DeepSeek-V4, Inkling, Nemotron-H, Muse Spark). `moe_balancing: auto` then resolves the family to `bias_update` where a slot exports the bias, else to `none` with a warning (`resolve_balancing_mode` in `halo/models/moe/balancing.py`; [`auto` resolution per family](../training-methods/callbacks.md#auto-resolution-per-family)).
 - `_SHARED_EXPERT_REQUIRED`: `True` by default: a declared shared expert the block does not carry raises as a rename instead of dropping the FFN from every output. `False` only where the block may lack one: a config flag decides (Bailing, Cohere2 MoE) or upstream ships none (LFM-2, Inkling 2).
 
-    `replicated_named_params()` is derived from the adopted name, so a family with the ordinary single shared expert writes no override. Replicated submodules are FSDP-ignored and DP-averaged by the router hook, and an undeclared one trips the same construction-time scan. Override `replicated_named_params()` only when the replicated set has a different shape: Qwen3.5/3.6, whose gate is a second module, Nemotron-H, with its latent projections, and Muse Spark, with its latent projections and its norms.
+    `replicated_named_params()` is derived from the adopted name, so a family with the ordinary single shared expert writes no override. Replicated submodules are FSDP-ignored and DP-averaged by the trainer's post-backward sweep, and an undeclared one trips the same construction-time scan. Override `replicated_named_params()` only when the replicated set has a different shape: Qwen3.5/3.6, whose gate is a second module, Nemotron-H, with its latent projections, and Muse Spark, with its latent projections and its norms.
 
 - `_TOPK_WEIGHT_NORM_EPS`: the floor the family's router adds to a top-k weight sum before dividing by it (default DeepSeek-V3's `1e-20`). Read it off the router: Qwen3, Qwen3.5/3.6, Cohere2 MoE, Laguna and Step-3.7 say `0.0`, LFM-2 `1e-6`, Muse Spark `1e-15`.
 - `_ROUTER_ATTR`: the attribute the router hangs off on both the block and the EP layer (default `gate`; GptOss says `router`).
 
     The expert activation has no such declaration: `_resolve_activation` reads `act_fn` off the expert container, then `hidden_act` off the block, then off its config, and raises when none names one.
 
-    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted, no routing knob is read, and no grad-sync hook registers: FSDP-ignored experts sync in the trainer's post-backward sweep.
+    `_ROUTER_ATTR = None` declares the router external to the EP layer, as Gemma4's sibling module is. Nothing is adopted and no routing knob is read; FSDP-ignored experts sync in the trainer's post-backward sweep.
 
 - `_fused_glu_mul`: the single seam for the GLU combine. `_resolve_activation` latches it from the resolved activation.
 
