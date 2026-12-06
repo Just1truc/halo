@@ -68,9 +68,7 @@ def run(ctx):
     ep_cfg = trainer._ep_config
     checks["stage_keeps_half_the_ep_layers"] = len(ep_modules) == TOTAL_LAYERS // PP_SIZE
     checks["sweep_reduces_across_replicas"] = bool(ep_cfg.sweep_reduces_across_replicas)
-    checks["no_in_backward_ep_hooks"] = not any(
-        p._post_accumulate_grad_hooks for _, m in ep_modules for p in m.parameters()
-    )
+    checks["no_in_backward_ep_hooks"] = all(not m._grad_sync_hooks for _, m in ep_modules)
     # Without this an etp_size silently collapsed to 1 would pass every equivalence gate below.
     shard = TINY_GPTOSS_CONFIG["intermediate_size"] // ETP_SIZE
     checks["expert_ffn_sharded_over_etp_group"] = dist.get_world_size(ep_cfg.expert_tp_group) == ETP_SIZE and all(

@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """PEFT ``modules_to_save`` on the MoE router under EP=2, on GptOss-20B.
 
-The trainer's post-backward sweep must DP-average the trained router copy, not just the original router param, or its
-grad silently drifts across DP ranks. The same backward without the sweep must differ across ranks, proving the sync
-came from it.
+The EP layer's DP-average hook sits on the original router param, so ``reattach_dp_average_grad_hooks`` must re-attach
+it to the trained copy, or its grad silently drifts across DP ranks. Removing the hooks must make the same backward
+differ across ranks, proving the sync came from them.
 """
 
 from types import SimpleNamespace
@@ -23,6 +23,7 @@ from halo.runtime.collectives import barrier
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.datasets import create_sft_dataset
 from tests.common.distributed import ensure_model_downloaded
+from tests.common.ep_reference import ep_layers
 from tests.common.harness import gpu_test_main
 from tests.common.memory import gpu_mem_gb
 from tests.common.models import GPT_OSS_20B
@@ -129,7 +130,7 @@ def run(ctx) -> dict:
         remove_unused_columns=False,
         dataloader_num_workers=0,
     )
-    # reject_unsynced_trainable_params firing wrongly raises here.
+    # reject_unsynced_trainable_params firing wrongly, or a missing reattach, raises here.
     trainer = DistributedSFTTrainer(
         model=model,
         args=config,
@@ -149,18 +150,21 @@ def run(ctx) -> dict:
     if not router_copies:
         raise RuntimeError("no trainable modules_to_save router copy found — modules_to_save did not wrap it")
 
-    log("\n[4/5] NEGATIVE control: rank-distinct backward without the sweep, grads must differ across ranks...")
+    log("\n[4/5] POSITIVE: rank-distinct backward, router copy grad must be DP-synced...")
     _rank_distinct_backward(tmodel, tokenizer, ctx.rank, ctx.local_rank)
-    neg_diff = any(not _grads_identical_across_ranks(p, ctx.world_size) for _, p in _router_copy_params(tmodel))
-    checks["router_grad_drifts_without_sweep"] = neg_diff
-    log(f"  router copy grad DIFFERS across ranks before the sweep: {neg_diff}")
-
-    log("\n[5/5] POSITIVE: the same backward then the post-backward sweep, router copy grad must be DP-synced...")
-    _rank_distinct_backward(tmodel, tokenizer, ctx.rank, ctx.local_rank)
-    trainer._run_deferred_grad_sweep()
     pos = all(_grads_identical_across_ranks(p, ctx.world_size) for _, p in _router_copy_params(tmodel))
     checks["router_grad_synced"] = pos
     log(f"  router copy grad identical across ranks: {pos}")
+
+    log("\n[5/5] NEGATIVE control: drop EP hooks, grads must differ across ranks...")
+    for layer in ep_layers(tmodel):
+        for hook in layer._grad_sync_hooks:
+            hook.remove()
+        layer._grad_sync_hooks.clear()
+    _rank_distinct_backward(tmodel, tokenizer, ctx.rank, ctx.local_rank)
+    neg_diff = any(not _grads_identical_across_ranks(p, ctx.world_size) for _, p in _router_copy_params(tmodel))
+    checks["router_grad_drifts_without_hook"] = neg_diff
+    log(f"  router copy grad DIFFERS across ranks without the hook: {neg_diff}")
 
     return {"checks": checks}
 

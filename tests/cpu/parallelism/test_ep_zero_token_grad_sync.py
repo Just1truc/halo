@@ -81,6 +81,7 @@ def test_no_topology_leaves_a_reducing_hook_on_any_rank():
             cfg = _make_ep(
                 rank, world_size=world, stage_world_size=world, nvlink_domain_size=world, node_local=True, **shape
             )
+            assert not (cfg.uses_backward_grad_hooks and cfg.needs_expert_grad_sync), (shape, rank)
             assert cfg.runs_post_backward_sweep == (not cfg.experts_fsdp_managed), (shape, rank)
 
 
@@ -95,7 +96,6 @@ def _single_group_sweep(expert_grad: torch.Tensor | None) -> nn.Parameter:
             sweep_reduces_across_replicas=False,
             runs_post_backward_sweep=True,
             expert_replica_group=None,
-            dp_scope_group=None,
             stage_world_size=8,
             expert_tp_size=2,
             fp32_grad_reduce=False,

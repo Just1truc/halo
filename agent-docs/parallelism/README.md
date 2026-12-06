@@ -128,7 +128,9 @@ What crosses the wire:
 Backward mirrors the table: every activation all-to-all / all-reduce has an autograd transpose. By
 default FSDP2 reduce-scatters after every accumulation micro-step's backward, and
 [`fsdp_defer_grad_sync`](data-parallelism.md#deferred-gradient-reduce-fsdp_defer_grad_sync) holds
-it to the last. The EP gradient sync runs once, in the post-backward sweep after the last micro-step.
+it to the last. The EP gradient sync runs on the last micro-step: the router hooks during its backward,
+once per recompute under reentrant checkpointing (an average that repeats harmlessly), and the deferred
+sweep after it.
 
 EP gradients sync outside FSDP2: the replicated router all-reduces over the world group (the stage
 under PP), and expert gradients all-reduce over the expert-replica group only when a run holds more than

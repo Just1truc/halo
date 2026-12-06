@@ -63,8 +63,8 @@ def reject_unsynced_trainable_params(
     """COLLECTIVE. Raise on every rank if a trainable parameter the FSDP2 wraps leave out has no gradient sync; it
     would drift across DP ranks while every loss stays finite."""
     candidate_set = IdentityParamSet(candidates)
-    # Across EP groups the post-backward sweep averages every trainable non-DTensor parameter, and a parameter
-    # outside the shard groups is never a DTensor. With one group it syncs what each EP layer declares.
+    # The deferred sweep averages every trainable non-DTensor parameter, and a parameter outside the
+    # shard groups is never a DTensor.
     deferred = ep_config is not None and ep_config.sweep_reduces_across_replicas
     covered: set[int] = set()
     for layer in ep_layers:
@@ -83,15 +83,15 @@ def reject_unsynced_trainable_params(
         if find_peft_model(model) is not None:
             remedy = (
                 "EP experts are trained via native grouped-LoRA (list expert projections in "
-                "lora_target_modules); the router/gate is trainable via lora_modules_to_save. "
-                "modules_to_save on any other EP-internal submodule is unsupported — remove it or target it "
-                "through the native EP-LoRA path."
+                "lora_target_modules); the router/gate is trainable via lora_modules_to_save (its "
+                "DP-sync hook is re-attached automatically). modules_to_save on any other EP-internal "
+                "submodule is unsupported — remove it or target it through the native EP-LoRA path."
             )
         else:
             remedy = (
                 "The family's EP layer must declare every trainable weight it owns: expert shards in "
                 "expert_named_params() (via FAMILY.expert_weight_roots) and replicated submodules in "
-                "replicated_named_params(), so the trainer's post-backward sweep syncs it."
+                "replicated_named_params(), so the layer's grad-sync hooks cover it."
             )
         reason = (
             f"{len(unsynced)} trainable parameter(s) outside FSDP2's shard groups have no other gradient "

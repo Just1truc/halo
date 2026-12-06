@@ -18,6 +18,7 @@ from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancin
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.distributed.expert_parallel.moe_layer.expert_lora import EPExpertLoraMixin
 from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
+from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
@@ -35,6 +36,7 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 class EPMoELayerBase(
     EPExpertComputeMixin,
     EPRoutingMixin,
+    EPGradSyncMixin,
     EPExpertLoraMixin,
     EPGatherMixin,
     EPBalancingBiasMixin,
@@ -63,7 +65,7 @@ class EPMoELayerBase(
 
     # Attribute the router hangs off, on the wrapped HF block and on this EP layer, declared once per family so the
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
-    # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and FSDP2 syncs the router.
+    # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
@@ -98,23 +100,11 @@ class EPMoELayerBase(
         return self._base_expert_named_params() + self.expert_lora_named_params()
 
     def replicated_named_params(self) -> list:
-        """``(name, param)`` for the fully replicated submodules the trainer's sweep DP-averages: the shared expert, empty
+        """``(name, param)`` for the fully replicated submodules the router hook DP-averages: the shared expert, empty
         when its slot is ``None``. Qwen3.5/3.6 and Nemotron-H extend it for their other replicated modules."""
         return self._submodule_named_params(
             [(self._shared_expert_attr, getattr(self, self._shared_expert_attr, None))]
         )
-
-    def synced_trainable_param_ids(self) -> set:
-        """Ids of the trainable params the trainer keeps DP/EP-consistent: all under FSDP2 or a cross-replica sweep,
-        else the declared ones the one-group sweep knows how to sync: experts and adapters (the divide), the live
-        router (``modules_to_save`` copy included) and replicated submodules (the DP average)."""
-        trainable = {id(p) for p in self.parameters() if p.requires_grad}
-        if self.ep_config.experts_fsdp_managed or self.ep_config.sweep_reduces_across_replicas:
-            return trainable
-        router = self._live_router_module()
-        declared = self.expert_named_params() + self.replicated_named_params()
-        declared += list(router.named_parameters()) if router is not None else []
-        return {id(p) for _n, p in declared if p.requires_grad}
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor, **kwargs): ...
@@ -162,6 +152,7 @@ class EPMoELayerBase(
         self.fp32_experts = ep_config.fp32_experts
 
         self.dispatcher = DeepEPDispatcher(ep_config, self.num_experts, hidden_dim)
+        self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
 
@@ -231,11 +222,13 @@ class EPMoELayerBase(
         self._init_fused_glu_params(experts, weights_already_sharded=weights_already_sharded)
 
     def _finalize_expert_init(self) -> None:
-        """Device, expert LoRA, fp32 upcasts. The upcast keeps the LoRA freeze's ``requires_grad``."""
+        """Device, expert LoRA, fp32 upcasts, grad-sync hooks. The upcast keeps the LoRA freeze's ``requires_grad`` and
+        rebinds each tensor, so the hooks register after it."""
         self.to(self._resident_device())
         self._init_expert_lora()
         self._upcast_router_to_fp32()
         self._upcast_experts_to_fp32()
+        self._install_gradient_sync_hooks()
 
     def _resident_device(self) -> torch.device:
         """A layer materialized on CPU stays for the trainer to move; one with no real device goes to this rank's."""

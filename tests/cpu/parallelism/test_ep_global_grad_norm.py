@@ -112,7 +112,7 @@ def _worker(rank: int, out: str) -> None:
 
 
 def _ep_etp(rank: int, dispatch_group, expert_tp_group) -> dict:
-    """No replicas, so the sweep divides the experts and averages the router over the world."""
+    """No replicas, so the sweep only divides the experts; the router arrives synced."""
     ep_config = SimpleNamespace(
         sweep_reduces_across_replicas=False,
         runs_post_backward_sweep=True,
@@ -123,14 +123,13 @@ def _ep_etp(rank: int, dispatch_group, expert_tp_group) -> dict:
         expert_tp_group=expert_tp_group,
         dispatch_ep_group=dispatch_group,
         num_ep_groups=1,
-        dp_scope_group=None,
     )
     model = _Model()
     model.expert.grad = _expert_grad(rank)
-    model.router.grad = _router_grad(rank)
+    model.router.grad = sum(_router_grad(r) for r in range(WORLD)) / WORLD
     host = _Host(model, ep_config)
     norm = host.accelerator.clip_grad_norm_(model.parameters(), MAX_NORM)
-    return {"norm": float(norm), "expert": model.expert.grad.tolist(), "router": model.router.grad.tolist()}
+    return {"norm": float(norm), "expert": model.expert.grad.tolist()}
 
 
 # world_size // expert_tp_size: the expert-TP partners share a batch.
@@ -176,8 +175,6 @@ def test_ep_etp_sums_the_expert_norm_over_both_legs(per_rank):
         assert result["norm"] == pytest.approx(reference, rel=1e-6), f"rank {rank}: {result['norm']} vs {reference}"
         expected = _expert_grad(rank) / EP_ETP_DIVISOR * coefficient
         assert result["expert"] == pytest.approx(expected.tolist(), rel=1e-5)
-        router = sum(_router_grad(r) for r in range(WORLD)) / WORLD * coefficient
-        assert result["router"] == pytest.approx(router.tolist(), rel=1e-5), f"rank {rank}: the sweep averages it"
 
 
 if __name__ == "__main__":

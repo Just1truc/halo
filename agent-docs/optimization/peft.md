@@ -219,10 +219,13 @@ only the adapters, so a pattern would select nothing. Use `lora_modules_to_save`
 ### Router training under EP
 
 The router/gate is absorbed into the EP module for every family but Gemma4, whose router is a sibling module
-the wrapper never owns. EP modules are FSDP-ignored, so their gradients are DP-averaged by the trainer's post-backward sweep,
-which reads the live parameters and so averages the trainable copy `modules_to_save` creates: `router` in
-`lora_modules_to_save` stays DP-consistent in every EP mode, and the ep1 FSDP-sharded path
-(`fsdp_shard_ep1_experts`) shards it like any other.
+the wrapper never owns. EP modules are FSDP-ignored, so their gradients are DP-averaged by a hook the EP
+layer registers at construction on the original router parameter, one that never sees the trainable copy
+`modules_to_save` creates.
+
+`EPMoELayerBase.reattach_dp_average_grad_hooks` re-attaches it to the live copy automatically, so `router` in
+`lora_modules_to_save` stays DP-consistent in every EP mode; the ep1 FSDP-sharded path
+(`fsdp_shard_ep1_experts`) and the multi-node deferred sweep already cover it.
 
 `modules_to_save` on any other EP-internal submodule is unsupported:
 `reject_unsynced_trainable_params` raises naming any trainable parameter left inside an EP module with
@@ -243,7 +246,7 @@ lora_target_modules:            # attention → PEFT; expert projections → nat
 lora_modules_to_save:           # full-trained (PEFT can't LoRA these)
 - embed_tokens
 - lm_head
-- router                        #   DP-averaged by the EP post-backward sweep
+- router                        #   DP-sync hook re-attached automatically under EP
 ```
 
 `examples/grpo/environmental/gptoss/vllm/gptoss-20b-code-contests-lora-ep4.yaml` is a full

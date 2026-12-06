@@ -73,7 +73,7 @@ case: `fsdp_shard_ep1_experts` at `ep_group_size == 1`, where FSDP2's reduce-sca
 experts is already the sole sync and deferring on top would double-sync it.
 
 It carries no node-count term: single-domain `ep2` (four groups on 8 GPUs) and `ep2+tp2` defer
-exactly as node-local `ep8×2` does. No EP layout registers an in-backward grad hook,
+exactly as node-local `ep8×2` does. Under a deferred topology no in-backward EP grad hook registers,
 expert or router, and every average runs in one post-backward sweep
 (`DistributedTrainerMixin._run_deferred_grad_sweep`).
 
@@ -84,10 +84,9 @@ intra-group DeepEP combine: rank-inconsistent collective order deadlocks.
 
 The sweep agrees each bucket's membership over that bucket's reduce group instead: a parameter some rank
 of the group touched is zero-filled where absent, and one no rank touched keeps no gradient, so the
-optimizer applies no weight decay to it. The TP and QLoRA sweeps agree theirs the same way. On a
-single-group EP run the same sweep (`EPConfig.runs_post_backward_sweep`) divides the experts by
-`world_size / expert_tp_size` with no collective and averages only the EP layers' router and replicated
-gradients, FSDP2 having reduced the rest.
+optimizer applies no weight decay to it. The TP and QLoRA sweeps agree theirs the same way. A
+single-group EP run keeps its router hooks, and the same sweep runs only its expert leg there
+(`EPConfig.runs_post_backward_sweep`): a divide by `world_size / expert_tp_size` with no collective.
 
 `EPConfig.is_deferred_dp` is narrower and holds on several domains only: `num_ep_groups > 1`,
 `ep_group_size > 1`, more than one NVLink domain, no expert-TP. Attention TP needs no term of its

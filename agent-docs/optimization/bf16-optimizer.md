@@ -110,7 +110,7 @@ These rows were measured on gpt-oss-20b at EP=2 with 4,096-token sequences at ba
 
 The `fp32_non_ep_params` delta is small for gpt-oss because its non-expert parameters are a minor fraction; large-vocabulary or attention-heavy models cost more.
 
-`fp32_grad_reduce: true` upcasts gradients to fp32 for every cross-rank reduction the mixin owns, then stores the averaged result in bf16. Those are FSDP2's `reduce_dtype` for dense parameters, the EP post-backward sweep, the TP replicated-grad sync and the QLoRA adapter all-reduce. It changes only the reduction and keeps bf16 master weights at 6 B/param, where `fp32_non_ep_params` changes the storage. An fp32 reduction is the TorchTitan, Megatron and DeepSpeed default.
+`fp32_grad_reduce: true` upcasts gradients to fp32 for every cross-rank reduction the mixin owns, then stores the averaged result in bf16. Those are FSDP2's `reduce_dtype` for dense parameters, the EP router grad-sync hooks and deferred sweep, the TP replicated-grad sync and the QLoRA adapter all-reduce. It changes only the reduction and keeps bf16 master weights at 6 B/param, where `fp32_non_ep_params` changes the storage. An fp32 reduction is the TorchTitan, Megatron and DeepSpeed default.
 
 NCCL's bf16 all-reduce accumulates in bf16, so its error grows with world size. On 8× B300 with real bf16 gradients (Halo 1.1.0 or earlier), the fp32 reduction is about 2.2× tighter (0.17% against 0.37% of signal), and the gap widens with scale. It doubles the bytes of that one collective.
 
@@ -118,7 +118,7 @@ The bucketed sweeps (`reduce_grads_bucketed`: the deferred cross-replica EP swee
 
 At the default bucket size of 256 MB with 2 buckets in flight, that is about 1.5 GB allocated after backward while every gradient is still live, the step's peak memory moment on the multi-node EP path. Halve `HALO_GRAD_BUCKET_MB` there if the step runs out of memory at the sweep.
 
-`fp32_non_ep_params` implies `fp32_grad_reduce` only for the FSDP2 reduce dtype. The EP post-backward sweep and the TP and QLoRA sweeps read `fp32_grad_reduce` directly, so set it explicitly to cover them. Enable it for runs over many ranks or nodes. It applies only on the mixin-managed (torchrun) path. An `accelerate launch` that manages FSDP or DDP itself takes its reduce dtype from Accelerate's plugin, and the trainer warns that the knob is unapplied.
+`fp32_non_ep_params` implies `fp32_grad_reduce` only for the FSDP2 reduce dtype. The EP router hooks, the deferred sweep and the TP and QLoRA sweeps read `fp32_grad_reduce` directly, so set it explicitly to cover them. Enable it for runs over many ranks or nodes. It applies only on the mixin-managed (torchrun) path. An `accelerate launch` that manages FSDP or DDP itself takes its reduce dtype from Accelerate's plugin, and the trainer warns that the knob is unapplied.
 
 ## Compatibility
 

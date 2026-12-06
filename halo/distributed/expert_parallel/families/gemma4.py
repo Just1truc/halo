@@ -16,7 +16,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
     HF_MODULE_NAMES = ("Gemma4TextExperts",)
     FAMILY = GEMMA4
 
-    # The router is a sibling module in the decoder layer, which FSDP2 shards and syncs.
+    # The router is a sibling module in the decoder layer, so only expert grad-sync hooks register.
     _ROUTER_ATTR = None
 
     @classmethod

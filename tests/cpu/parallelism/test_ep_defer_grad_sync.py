@@ -1,7 +1,6 @@
 #!/usr/bin/env python
-"""EPConfig deferred-grad-sync and DP-scope-group contracts, and the post-backward sweep that owns every EP grad sync.
-PP forces ``gradient_accumulation_steps`` to 1, so post-accumulate hooks would fire per microbatch and re-scale synced
-gradients."""
+"""EPConfig deferred-grad-sync and DP-scope-group contracts. PP forces ``gradient_accumulation_steps`` to 1, so
+post-accumulate hooks would fire per microbatch and re-scale synced gradients."""
 
 from __future__ import annotations
 
@@ -10,14 +9,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
+_GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
 # The sweep's globals, which the deferred-sync tests patch.
 _MIXIN_MOD = "halo.trainers.parallelism.grad_sync"
 
@@ -35,11 +35,12 @@ def _make_ep(rank: int, *, world_size: int, stage_world_size: int, fsdp_shard_ep
 
 
 def test_defer_false_without_pp_single_node():
-    """No cross-replica reduce, but the sweep still owns the router average and the expert divide."""
+    """Router hooks stay, the expert divide defers."""
     cfg, _ = _make_ep(0, world_size=8, stage_world_size=8, ep_size=8, nvlink_domain_size=8, node_local=True)
     assert cfg.num_rank_blocks == 1
     assert not cfg.is_deferred_dp
     assert not cfg.sweep_reduces_across_replicas
+    assert cfg.uses_backward_grad_hooks
     assert cfg.runs_post_backward_sweep
     assert cfg.dp_scope_group is None
 
@@ -195,6 +196,38 @@ def test_pp1_new_group_sequence_bit_identical_to_pre_pp():
     assert calls == [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2, 4, 6), (1, 3, 5, 7)], calls
 
 
+def _router_hook_from(**ep_attrs):
+    # Every attribute a real EPConfig sets: a getattr default would mask a typo into no expert grad sync.
+    defaults = {
+        "stage_world_size": 8,
+        "expert_tp_size": 1,
+        "needs_expert_grad_sync": False,
+        "fp32_grad_reduce": False,
+        "dp_scope_group": None,
+    }
+    return build_dp_average_grad_hook(SimpleNamespace(**{**defaults, **ep_attrs}))
+
+
+def test_router_hook_reduces_over_dp_scope_group():
+    """A world-group all-reduce under PP would blend gradients of different layers across stages."""
+    for scope_group in (None, object()):
+        hook = _router_hook_from(dp_scope_group=scope_group)
+        recorded: dict = {}
+
+        def _fake_reduce_grad(grad, *, op, divisor, group, fp32, _rec=recorded):
+            _rec.update(op=op, divisor=divisor, group=group, fp32=fp32)
+
+        param = nn.Parameter(torch.randn(2, 2))
+        param.grad = torch.randn(2, 2)
+        with (
+            patch(f"{_GS_MOD}.reduce_grad", _fake_reduce_grad),
+            patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
+        ):
+            hook(param)
+        assert recorded["group"] is scope_group, recorded
+        assert recorded["divisor"] == 8, recorded  # Block width, not global world.
+
+
 class _FakeDTensor:
     """Only the isinstance test and the mesh matter."""
 
@@ -236,35 +269,6 @@ def _deferred_sweep_host(**ep_attrs):
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
     return host
-
-
-class _FakeGrad:
-    def __init__(self):
-        self.divisors: list = []
-
-    def div_(self, divisor):
-        self.divisors.append(divisor)
-
-
-def test_one_ep_group_sweep_averages_the_router_over_the_dp_scope_and_divides_the_experts():
-    """With one EP group the combine already summed the experts, so they take only the divide; the router and
-    replicated grads take one bucketed AVG over the DP scope (under PP, the stage's rank block)."""
-    scope_group = object()
-    expert, router = _FakeParam(object()), _FakeParam(object())
-    expert.grad, router.grad = _FakeGrad(), "router-grad"
-    host = _deferred_sweep_host(sweep_reduces_across_replicas=False, is_deferred_dp=False, dp_scope_group=scope_group)
-    host._get_sharded_expert_param_ids = lambda: {id(expert)}
-    host._get_ep_param_ids = lambda: {id(expert), id(router)}
-    host._top_level_model = lambda: SimpleNamespace(named_parameters=lambda: [("e", expert), ("r", router)])
-    reduced: list = []
-    with (
-        patch(f"{_MIXIN_MOD}.agree_grad_presence", lambda params, group=None: list(params)),
-        patch(f"{_MIXIN_MOD}.reduce_grads_bucketed", lambda grads, **kwargs: reduced.append((grads, kwargs))),
-    ):
-        DistributedTrainerMixin._run_deferred_grad_sweep(host)
-    assert expert.grad.divisors == [8], "the expert grad takes the stage-width divide, once"
-    world = [(grads, kwargs) for grads, kwargs in reduced if grads]
-    assert world == [(["router-grad"], {"op": dist.ReduceOp.AVG, "group": scope_group, "fp32": False})], reduced
 
 
 def test_deferred_replica_average_refuses_the_world_group_fallback():
@@ -347,7 +351,6 @@ def test_each_run_sweeps_its_own_first_step():
             sweep_reduces_across_replicas=False,
             runs_post_backward_sweep=True,
             expert_replica_group=None,
-            dp_scope_group=None,
             stage_world_size=4,
             expert_tp_size=1,
             fp32_grad_reduce=False,

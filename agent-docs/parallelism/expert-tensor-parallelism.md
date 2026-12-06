@@ -65,8 +65,9 @@ The two all-reduces are the Megatron-LM scatter-gather pattern, a matched autogr
   `SumGradAcrossGroup` owns the input-gradient reduction and each shard's weight gradient is correct
   on its own.
 
-The trainer's post-backward sweep (`_run_deferred_grad_sweep`, `halo/trainers/parallelism/grad_sync.py`)
-divides the gradients by these counts:
+The trainer's expert sweep (`_run_deferred_grad_sweep`, `halo/trainers/parallelism/grad_sync.py`) and the
+router hook (`build_dp_average_grad_hook`, `halo/distributed/expert_parallel/moe_layer/grad_sync.py`) divide
+the gradients by these counts:
 
 | Parameter | Divisor | Rationale |
 |---|---|---|
@@ -199,7 +200,7 @@ The result is a standard HuggingFace checkpoint; ETP sharding is re-applied at m
 ([restrictions](expert-parallelism.md#per-family-ep-restrictions)), which `reject_unsupported_model` refuses off
 `config.json`. ETP shards expert FFN
 weights only: the router stays replicated in every family, whether it sits outside the EP layer
-and is FSDP-managed (Gemma 4) or inside it and is synced by the EP post-backward sweep (everyone else,
+and is FSDP-managed (Gemma 4) or inside it and is synced by the EP router hook (everyone else,
 including Zaya). A dense model raises at load: pure ETP has `ep_group_size > 1`, which
 `reject_ep_without_family` refuses where no EP layer wraps.
 

@@ -207,6 +207,8 @@ load_distributed_model            halo/model_loading/parallel/loader.py
    ▼
 DistributedTrainerMixin._configure_distributed_modes
    │  • FSDP2 fully_shard (EP modules in ignored_params, except at ep_group_size == 1)
+   │  • router grad-sync hooks already attached at EP-layer construction (load);
+   │    PEFT modules_to_save router copies re-hooked here
    ▼
 trainer.train()  ── HF training loop, DDP wrapping skipped
    │  • forward → loss → backward

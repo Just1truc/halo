@@ -4,6 +4,8 @@ show up, and a raising control fails the verdict."""
 import pytest
 import torch
 
+from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.moe_layer import grad_sync
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.equivalence import ep_bitwise
@@ -31,6 +33,7 @@ from tests.common.equivalence.tensor_records import (
 )
 from tests.common.models import TINY_QWEN3_MOE_CONFIG
 from tests.common.repo import REPO_ROOT
+from tests.common.rosters import ep_layer_class_by_model_type
 
 CPU = LAUNCHES["cpu"][0]
 GROUPED = LAUNCHES["gpu"][0]
@@ -111,14 +114,23 @@ def test_each_forward_variant_records_what_sets_it_apart(roster):
 
 
 def test_each_construction_variant_records_what_sets_it_apart(roster):
-    # The trainer's post-backward sweep owns every EP grad sync, so no layout registers a hook.
-    for variant, layout in CONSTRUCTION_VARIANTS.items():
-        for family in FAMILIES:
-            record = _records(roster, family, variant)
-            assert [_hooks(record, rank) for rank in range(layout.world_size)] == [[]] * layout.world_size, variant
+    hooked = _records(roster, "qwen3_moe", "in_backward_grad_sync")
+    router_hooks = [line for line in _hooks(hooked, 0) if line.startswith(f"{ROUTER} ")]
+    assert router_hooks == [f"{ROUTER} all_reduce(RedOpType.SUM, torch.float32, default group) scale 0.5"]
+    # The post-backward sweep, which a reentrant recompute cannot repeat.
+    assert not any(line.startswith(f"{EXPERT_SHARD} ") for line in _hooks(hooked, 1))
 
-    saved = _records(roster, "qwen3_moe", "modules_to_save")["orders"]["rank0/named_parameters"]
-    assert any(".gate.modules_to_save.default.weight " in line and line.endswith(" True") for line in saved)
+    deferred = _records(roster, "qwen3_moe", "deferred_grad_sync")
+    assert [_hooks(deferred, rank) for rank in range(4)] == [[]] * 4
+
+    saved = _hooks(_records(roster, "qwen3_moe", "modules_to_save"), 0)
+    assert any(".gate.modules_to_save.default.weight all_reduce(" in line for line in saved)
+    # An external router (Gemma 4) is FSDP2's.
+    layer_classes = ep_layer_class_by_model_type()
+    owners = [family for family in FAMILIES if layer_classes[family]._ROUTER_ATTR is not None]
+    assert owners and all(
+        _records(roster, family, "in_backward_grad_sync")["orders"]["rank0/grad_hooks"] for family in owners
+    )
 
     shards = _records(roster, "qwen3_moe", "etp_construction")["tensors"]
     assert not torch.equal(shards[f"rank0/{EXPERT_SHARD}"], shards[f"rank1/{EXPERT_SHARD}"])
@@ -157,7 +169,7 @@ def test_a_rescaled_glu_combine_is_a_logit_and_gradient_delta(monkeypatch, tmp_p
 
 
 def test_a_router_master_at_another_dtype_is_a_dtype_delta(monkeypatch, tmp_path):
-    baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["one_ep_group"])
+    baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["in_backward_grad_sync"])
 
     def to_fp64(self):
         setattr(self, self._ROUTER_ATTR, getattr(self, self._ROUTER_ATTR).double())
@@ -166,13 +178,85 @@ def test_a_router_master_at_another_dtype_is_a_dtype_delta(monkeypatch, tmp_path
 
     entries = _differences(
         baseline,
-        _produced(tmp_path / "mutated", ["qwen3_moe"], ["one_ep_group"]),
+        _produced(tmp_path / "mutated", ["qwen3_moe"], ["in_backward_grad_sync"]),
         "qwen3_moe",
-        "one_ep_group",
+        "in_backward_grad_sync",
     )
 
     assert any(entry.startswith("orders/rank0/named_parameters") and "torch.float64" in entry for entry in entries)
     assert f"tensors/rank0/{ROUTER}: torch.float32[8, 256] != torch.float64[8, 256]" in entries
+
+
+def test_unregistered_gradient_hooks_are_an_order_delta(monkeypatch, tmp_path):
+    baseline = _produced(tmp_path / "baseline", ["gpt_oss"], ["in_backward_grad_sync"])
+    monkeypatch.setattr(EPMoELayerBase, "_install_gradient_sync_hooks", lambda self: None)
+
+    entries = _differences(
+        baseline,
+        _produced(tmp_path / "mutated", ["gpt_oss"], ["in_backward_grad_sync"]),
+        "gpt_oss",
+        "in_backward_grad_sync",
+    )
+
+    assert {entry.split("[")[0] for entry in entries} == {"orders/rank0/grad_hooks", "orders/rank1/grad_hooks"}
+
+
+def _local_average_hook(ep_config):
+    """Divides by the DP width without reducing first."""
+
+    def hook(param):
+        param.grad.div_(ep_config.stage_world_size)
+
+    return hook
+
+
+def test_a_router_hook_without_its_all_reduce_is_an_order_delta(monkeypatch, tmp_path):
+    """The same hook count, a different hook."""
+    baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["in_backward_grad_sync"])
+    monkeypatch.setattr(grad_sync, "build_dp_average_grad_hook", _local_average_hook)
+
+    entries = _differences(
+        baseline,
+        _produced(tmp_path / "mutated", ["qwen3_moe"], ["in_backward_grad_sync"]),
+        "qwen3_moe",
+        "in_backward_grad_sync",
+    )
+
+    assert {entry.split("[")[0] for entry in entries} == {"orders/rank0/grad_hooks", "orders/rank1/grad_hooks"}
+    assert all("all_reduce" in entry.split(" != ")[0] for entry in entries)
+
+
+def test_a_hook_under_a_deferred_sync_is_a_delta(monkeypatch, tmp_path):
+    """The router hooks register on every rank."""
+    baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["deferred_grad_sync"])
+    init = EPConfig.__init__
+
+    def undeferred(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self.sweep_reduces_across_replicas = False
+
+    monkeypatch.setattr(EPConfig, "__init__", undeferred)
+
+    entries = _differences(
+        baseline,
+        _produced(tmp_path / "mutated", ["qwen3_moe"], ["deferred_grad_sync"]),
+        "qwen3_moe",
+        "deferred_grad_sync",
+    )
+
+    world = CONSTRUCTION_VARIANTS["deferred_grad_sync"].world_size
+    assert {entry.split("[")[0] for entry in entries} == {f"orders/rank{rank}/grad_hooks" for rank in range(world)}
+
+
+def test_a_saved_router_left_unhooked_is_an_order_delta(monkeypatch, tmp_path):
+    baseline = _produced(tmp_path / "baseline", ["qwen3_moe"], ["modules_to_save"])
+    monkeypatch.setattr(EPMoELayerBase, "reattach_dp_average_grad_hooks", lambda self: 0)
+
+    entries = _differences(
+        baseline, _produced(tmp_path / "mutated", ["qwen3_moe"], ["modules_to_save"]), "qwen3_moe", "modules_to_save"
+    )
+
+    assert {entry.split("[")[0] for entry in entries} == {"orders/rank0/grad_hooks", "orders/rank1/grad_hooks"}
 
 
 def test_a_shifted_replay_selection_is_a_routing_delta(monkeypatch, tmp_path):
