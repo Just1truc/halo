@@ -1,0 +1,68 @@
+"""A fused Triton relu2 (``relu(x) ** 2``) for Nemotron-H's experts and shared expert: one pass per direction, bitwise
+equal to transformers' ``ReLUSquaredActivation`` and its autograd."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd import Function
+
+from halo.env import env_flag
+
+_BLOCK = 4096
+
+
+def relu_squared_enabled() -> bool:
+    """Whether the fused relu2 replaces Nemotron-H's eager activation (``HALO_RELU2_KERNEL``, default on)."""
+    return env_flag("HALO_RELU2_KERNEL", True)
+
+
+# The row count varies per step (the EP receive), so the element count must not select a new variant mid-run.
+@triton.jit(do_not_specialize=["n"])
+def _relu_squared_fwd(X, Y, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    r = tl.maximum(tl.load(X + offsets, mask=mask).to(tl.float32), 0.0)
+    tl.store(Y + offsets, (r * r).to(Y.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _relu_squared_bwd(X, G, DX, n, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    r = tl.maximum(tl.load(X + offsets, mask=mask).to(tl.float32), 0.0)
+    g = tl.load(G + offsets, mask=mask).to(tl.float32)
+    # Eager's square backward multiplies the grad by ``2 * r`` (exact) in one rounding; relu's mask then zeroes r <= 0.
+    tl.store(DX + offsets, (g * (2.0 * r)).to(DX.dtype.element_ty), mask=mask)
+
+
+class _ReluSquared(Function):
+    @staticmethod
+    def forward(ctx, x):
+        x = x.contiguous()
+        y = torch.empty_like(x)
+        n = x.numel()
+        if n:
+            _relu_squared_fwd[(triton.cdiv(n, _BLOCK),)](x, y, n, BLOCK=_BLOCK)
+        ctx.save_for_backward(x)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        grad = grad.contiguous()
+        dx = torch.empty_like(x)
+        n = x.numel()
+        if n:
+            _relu_squared_bwd[(triton.cdiv(n, _BLOCK),)](x, grad, dx, n, BLOCK=_BLOCK)
+        return dx
+
+
+class ReluSquared(torch.nn.Module):
+    """``relu(x) ** 2`` on the fused kernel for a floating CUDA tensor, else transformers' eager body."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            return _ReluSquared.apply(x)
+        return torch.square(torch.relu(x))

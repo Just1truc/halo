@@ -14,11 +14,13 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.activations import ReLUSquaredActivation
 
 from halo.env import env_flag
 from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
 from halo.kernels.grouped_mm import replay_budget_ok
 from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved
+from halo.kernels.relu_squared import ReluSquared, relu_squared_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -294,6 +296,23 @@ def _patch_gated_rmsnorm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _patch_relu_squared(module_cls: type[nn.Module]) -> None:
+    """Give ``module_cls`` the fused relu2 where it built transformers' eager one; the EP layer adopts the experts'
+    ``act_fn``, so the routed and shared experts both take it. Idempotent by a marker on ``__init__``."""
+    original_init = module_cls.__init__
+    if getattr(original_init, "_halo_relu_squared", False):
+        return
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if relu_squared_enabled() and isinstance(self.act_fn, ReLUSquaredActivation):
+            self.act_fn = ReluSquared()
+
+    __init__._halo_relu_squared = True
+    module_cls.__init__ = __init__
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -395,10 +414,13 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_rmsnorm()
+    _patch_relu_squared(nemotron_modeling.NemotronHExperts)
+    _patch_relu_squared(nemotron_modeling.NemotronHMLP)
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its gated mixer norm, its time-step limit, "
+            "Patched Nemotron-H's Mamba scan per group and document, its gated mixer norm, its experts' relu2, its "
+            "time-step limit, "
             "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

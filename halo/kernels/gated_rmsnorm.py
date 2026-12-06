@@ -30,14 +30,16 @@ def gated_rmsnorm_available(hidden_states: torch.Tensor, gate: torch.Tensor | No
 
 
 @triton.jit
-def _gated_rmsnorm_fwd(Xp, Gp, Wp, Op, D: tl.constexpr, GS: tl.constexpr, EPS: tl.constexpr, BR: tl.constexpr):
+def _gated_rmsnorm_fwd(
+    Xp, Gp, Wp, Op, D: tl.constexpr, G_STRIDE: tl.constexpr, GS: tl.constexpr, EPS: tl.constexpr, BR: tl.constexpr
+):
     pr = tl.program_id(0)
     g = tl.program_id(1)
     rows = pr * BR + tl.arange(0, BR)
     cols = tl.arange(0, GS)
     off = rows[:, None] * D + g * GS + cols[None, :]
     x = tl.load(Xp + off).to(tl.float32)
-    gt = tl.load(Gp + off).to(tl.float32)
+    gt = tl.load(Gp + rows[:, None] * G_STRIDE + g * GS + cols[None, :]).to(tl.float32)
     h = x * (gt * tl.sigmoid(gt))
     var = tl.sum(h * h, axis=1) / GS
     h = h * tl.rsqrt(var + EPS)[:, None]
@@ -46,7 +48,18 @@ def _gated_rmsnorm_fwd(Xp, Gp, Wp, Op, D: tl.constexpr, GS: tl.constexpr, EPS: t
 
 @triton.jit
 def _gated_rmsnorm_bwd(
-    DYp, Xp, Gp, Wp, DXp, DGp, DWp, D: tl.constexpr, GS: tl.constexpr, EPS: tl.constexpr, BR: tl.constexpr
+    DYp,
+    Xp,
+    Gp,
+    Wp,
+    DXp,
+    DGp,
+    DWp,
+    D: tl.constexpr,
+    G_STRIDE: tl.constexpr,
+    GS: tl.constexpr,
+    EPS: tl.constexpr,
+    BR: tl.constexpr,
 ):
     pr = tl.program_id(0)
     g = tl.program_id(1)
@@ -55,7 +68,7 @@ def _gated_rmsnorm_bwd(
     off = rows[:, None] * D + g * GS + cols[None, :]
     dy = tl.load(DYp + off).to(tl.float32)
     x = tl.load(Xp + off).to(tl.float32)
-    gt = tl.load(Gp + off).to(tl.float32)
+    gt = tl.load(Gp + rows[:, None] * G_STRIDE + g * GS + cols[None, :]).to(tl.float32)
     w = tl.load(Wp + g * GS + cols).to(tl.float32)
     sig = tl.sigmoid(gt)
     gval = gt * sig
@@ -72,16 +85,18 @@ def _gated_rmsnorm_bwd(
 
 
 class _GatedRMSNorm(Function):
-    """Autograd op over ``(hidden_states, gate, weight)``; group size and eps are non-tensor arguments."""
+    """Autograd op over ``(hidden_states, gate, weight)``; group size and eps are non-tensor arguments. The output takes
+    the gate's dtype: the mixer rounds the norm's output to its input dtype, which the gate shares, and one
+    round-to-nearest-even store is the cast it would apply. ``gate`` is read through its row stride, uncopied."""
 
     @staticmethod
     def forward(ctx, x, gate, weight, group_size, eps):
         d = x.shape[-1]
         x2 = x.reshape(-1, d)
         g2 = gate.reshape(-1, d)
-        out = torch.empty_like(x2)
+        out = torch.empty(x2.shape, dtype=gate.dtype, device=x2.device)
         _gated_rmsnorm_fwd[(x2.shape[0] // _BR, d // group_size)](
-            x2, g2, weight, out, D=d, GS=group_size, EPS=eps, BR=_BR, num_warps=_WARPS
+            x2, g2, weight, out, D=d, G_STRIDE=g2.stride(0), GS=group_size, EPS=eps, BR=_BR, num_warps=_WARPS
         )
         ctx.save_for_backward(x2, g2, weight)
         ctx.group_size = group_size
@@ -94,7 +109,7 @@ class _GatedRMSNorm(Function):
         x2, g2, weight = ctx.saved_tensors
         d = x2.shape[-1]
         dx = torch.empty_like(x2)
-        dg = torch.empty_like(g2)
+        dg = torch.empty(g2.shape, dtype=g2.dtype, device=g2.device)
         dw = torch.zeros_like(weight, dtype=torch.float32)
         _gated_rmsnorm_bwd[(x2.shape[0] // _BR, d // ctx.group_size)](
             dout.reshape(-1, d).contiguous(),
@@ -105,6 +120,7 @@ class _GatedRMSNorm(Function):
             dg,
             dw,
             D=d,
+            G_STRIDE=g2.stride(0),
             GS=ctx.group_size,
             EPS=ctx.eps,
             BR=_BR,
@@ -114,5 +130,7 @@ class _GatedRMSNorm(Function):
 
 
 def gated_rmsnorm(hidden_states, gate, weight, group_size, eps):
-    """The fused gated RMSNorm. ``gate`` may be a non-contiguous slice (the in_proj output), so it is copied."""
-    return _GatedRMSNorm.apply(hidden_states.contiguous(), gate.contiguous(), weight, group_size, float(eps))
+    """The fused gated RMSNorm, in the gate's dtype. ``gate`` may be a row-strided slice (the in_proj output)."""
+    if gate.stride(-1) != 1:
+        gate = gate.contiguous()
+    return _GatedRMSNorm.apply(hidden_states.contiguous(), gate, weight, group_size, float(eps))
