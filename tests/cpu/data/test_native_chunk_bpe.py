@@ -211,9 +211,10 @@ def test_encoding_a_text_teaches_the_encoder_its_characters():
     """A non-ASCII chunk goes to Python once; its characters are then learned, so a new chunk of them stays in C."""
     tokenizer = _trained(_O200K, True)
     encoder = find_chunk_cached_bpe(tokenizer)
-    assert encoder._native.split("naïf".encode()) is None
-    assert encoder.encode(["un café naïve"]) == _backend_ids(tokenizer, ["un café naïve"])
-    assert encoder._native.split("naïf".encode()) == [5]
+    assert not {"ŵ", "ŷ"} & {char for text in chunk_cached_bpe._PROBE_TEXTS for char in text}
+    assert encoder._native.split("ŵŷ".encode()) is None
+    assert encoder.encode(["Cymraeg: ŵ ŷ"]) == _backend_ids(tokenizer, ["Cymraeg: ŵ ŷ"])
+    assert encoder._native.split("ŵŷ".encode()) == [4]
 
 
 @pytest.mark.parametrize("ignore_merges", [False, True])

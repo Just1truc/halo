@@ -41,9 +41,10 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
 - Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through
   ctypes by `native_chunk_bpe.py`). The batch map compiles it with the image's `cc` in the process that forks its
   workers, so they inherit it. The pre-tokenizer regex runs there as a backtracking program compiled from the pattern's
-  stdlib parse, each class spelled out by its ASCII members, and the BPE runs from the tokenizer's own vocabulary and
-  merges, so an ASCII chunk the cache has not seen never reaches Python. A chunk the C encoder cannot split goes back
-  to the Python cache above.
+  stdlib parse, each class a one-character `regex` that gives the ASCII characters' masks, and the BPE runs from the
+  tokenizer's own vocabulary and merges. One C pass encodes a batch; a chunk holding a character the encoder has not
+  been taught, or one the program leaves unsplit, goes back to the Python cache above with its place, and Python
+  inserts its ids and teaches the encoder the masks of its characters, so the next chunk of them stays in C.
 
 The chunk cache keeps the ids exact:
 
@@ -53,20 +54,21 @@ The chunk cache keeps the ids exact:
 - Some texts go to the backend whole: those with an added token, a run the regex leaves unmatched at a cut, or a
   character this interpreter's Unicode tables leave unassigned (the two regex engines may class it differently).
 - Probe texts must match the backend at build time, or the build raises. The C encoder's program must also split
-  every ASCII character in a set of contexts as `regex` does, or the cache stays in Python.
+  every ASCII character and every assigned character of the probe texts in a set of contexts as `regex` does, or the
+  cache stays in Python. A test checks it does around every assigned code point.
 - A test checks that both engines split every assigned code point alike.
 - The kit's digest of every row's `input_ids` matches the base commit's.
 
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,258,964.4 to 25,865,774.1 text-tokens/s, a gain of 6.0733. The inputs and
+side. The tokenize stage went from 4,321,327.1 to 36,013,792.5 text-tokens/s, a gain of 8.3340. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,573.9 to 12,881.6 input rows/s, a gain of 3.6044, in the same H200 job against the same base. Its `result.json` and
+3,631.1 to 15,089.8 input rows/s, a gain of 4.1557, in the same H200 job against the same base. Its `result.json` and
 log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
@@ -95,9 +97,10 @@ Nothing outside Halo and the libraries its image already holds.
   leaves the tokenizer on `encode_batch_fast`.
 - Each map worker holds its own cache, emptied when it reaches its entry limit.
 - `text_batch_size: 0` restores the per-row path, filter pass included.
-- The C encoder needs a C compiler on the host and compiles inside the measured stage. It runs ASCII chunks only: a
-  non-ASCII chunk it has not seen is encoded in Python. A host without a compiler, or a pattern with a construct its
-  program does not run, keeps the Python cache, with a one-time warning and the same ids.
+- The C encoder needs a C compiler on the host and compiles inside the measured stage. It hands Python the first chunk
+  holding each non-ASCII character it has not been taught, and every chunk holding a character this interpreter leaves
+  unassigned. A host without a compiler, or a pattern with a construct its program does not run, keeps the Python
+  cache, with a one-time warning and the same ids.
 - Measured on the gpt-oss row only; the other tokenization rows were not measured.
 
 ## Acknowledgment
