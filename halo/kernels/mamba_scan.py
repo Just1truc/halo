@@ -629,7 +629,8 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
     d_adt_lh = d_adt.permute(0, 1, 3, 2).contiguous()
     d_dt_lh = torch.empty(b, Cs, chunk_size, H, dtype=torch.float32, device=dev)
-    d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=torch.float32, device=dev)
+    # In the input's dtype: one round-to-nearest-even store is the cast autograd would apply to an fp32 gradient.
+    d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=hidden.dtype, device=dev)
     _tail_kernel[(b * Cs * chunk_size * H,)](
         dX, Hd, dtp.reshape(b, Cs, chunk_size, H).contiguous(), A, DY, D, d_adt_lh, d_dt_lh, d_hidden, P=P, H=H
     )
@@ -637,7 +638,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
     d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())
     d_hidden = d_hidden.reshape(b, -1, H, P)
-    d_D = (DY * Hd).sum(dim=(0, 1, 3))
+    d_D = (DY * Hd).sum(dim=(0, 1, 2, 4))
     return (
         d_hidden,
         d_dtpre.reshape(b, -1, H),
