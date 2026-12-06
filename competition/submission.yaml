@@ -71,12 +71,12 @@ result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
   repeats: 3
-  baseline: 4321327.1
-  value: 36013792.5
+  baseline: 4951300.1
+  value: 46231560.6
   seed: null
   conditions: 'reference row gpt-oss-20b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
     on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
-    per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 8.3340 (+733.40%): the geometric mean of the speedups of
+    per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 9.3373 (+833.73%): the geometric mean of the speedups of
     the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every repeat:
     inputs, batch_digests.'
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
@@ -85,8 +85,8 @@ result:
   # and 128k.
   points:
   - label: whole sample
-    baseline: 4321327.1
-    value: 36013792.5
+    baseline: 4951300.1
+    value: 46231560.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -164,7 +164,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: ["competition/results/gpt-oss-20b-tokenization-cpu16/result.json", "competition/results/gpt-oss-20b-tokenization-cpu16/hf-job.log", "competition/results/gpt-oss-20b-data-processing-cpu16/result.json", "competition/results/gpt-oss-20b-data-processing-cpu16/hf-job.log"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Measured on a HuggingFace Jobs h200 machine (public.ecr.aws/whitecircle/halo:hopper-1.3.0), the head and base cloned from this branch and measured by compare.py run in one job; the row runs on CPU only. The chunk cache uses the regex module the public image already holds (a transformers dependency) and compiles its C encoder with the image's gcc: nothing is installed. End to end, the whole packed bake (row gpt-oss-20b-data-processing-cpu16, same kit, same base, same H200 job, 3 interleaved repeats per side) went from 3,631.1 to 15,089.8 input rows/s, a gain of 4.1557, with the inputs and batch-digest checks passing."           # free form: anything else the judges should know
+notes: "Measured on a HuggingFace Jobs h200 machine (public.ecr.aws/whitecircle/halo:hopper-1.3.0), the head and base cloned from this branch and measured by compare.py run in one job; the row runs on CPU only. The chunk cache uses the regex module the public image already holds (a transformers dependency) and compiles its C encoder with the image's gcc: nothing is installed. End to end, the whole packed bake (row gpt-oss-20b-data-processing-cpu16, same kit, same base, same H200 job, 3 interleaved repeats per side) went from 3,996.2 to 18,775.8 input rows/s, a gain of 4.6985, with the inputs and batch-digest checks passing."           # free form: anything else the judges should know
 limitations: "Only mode: text preparation changes; chat and VLM bakes keep the per-row path. The chunk cache applies to a byte-level BPE tokenizer whose pre-tokenizer is one regex Split then ByteLevel with no normalizer and no added token holding a space (gpt-oss, and the cl100k form of Llama 3); any other tokenizer, or a regex the parse cannot prove safe, keeps encode_batch_fast. The cut analysis reads the regex with the standard library's internal parser (re._parser, Python 3.12); a parser it cannot read leaves the tokenizer on encode_batch_fast. Each map worker holds its own cache, emptied when it reaches its entry limit. text_batch_size: 0 restores the per-row path. The C encoder needs a C compiler on the host (the public image has gcc), compiles in the clock, and hands Python each chunk holding a character it has not been taught yet (its first sight of each non-ASCII character) and every character this interpreter leaves unassigned. A pattern with a construct its program does not run (a possessive repeat, a lookahead past one character) keeps the Python cache. Only the gpt-oss tokenization row was measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

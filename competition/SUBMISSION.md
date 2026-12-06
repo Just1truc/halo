@@ -62,13 +62,13 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,321,327.1 to 36,013,792.5 text-tokens/s, a gain of 8.3340. The inputs and
+side. The tokenize stage went from 4,951,300.1 to 46,231,560.6 text-tokens/s, a gain of 9.3373. The inputs and
 batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
 run on an H200 machine. `result.json` and the job log are under
 `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,631.1 to 15,089.8 input rows/s, a gain of 4.1557, in the same H200 job against the same base. Its `result.json` and
+3,996.2 to 18,775.8 input rows/s, a gain of 4.6985, in the same H200 job against the same base. Its `result.json` and
 log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 
 ## How to reproduce
