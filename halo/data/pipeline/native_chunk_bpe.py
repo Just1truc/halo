@@ -228,10 +228,9 @@ def _load(process: subprocess.Popen, library: Path) -> ctypes.CDLL:
         _P,
         _LONG,
         ctypes.c_char_p,
-        _P,
-        _P,
         _LONG,
-        ctypes.c_char_p,
+        _LONG,
+        _LONG,
         _LONG,
         _LONG,
         _P,
@@ -253,23 +252,14 @@ def _load(process: subprocess.Popen, library: Path) -> ctypes.CDLL:
     return lib
 
 
-def _vocabulary(backend: Tokenizer, byte_level: Mapping[int, str]) -> tuple[bytes, np.ndarray, np.ndarray]:
-    """The BPE vocabulary with each token back in raw bytes: a key blob, its offsets and the ids."""
-    vocab = backend.get_vocab(with_added_tokens=False)
-    tokens = list(vocab)
-    raw = {ord(char): byte for byte, char in byte_level.items()}
-    keys = "".join(tokens).translate(raw).encode("latin-1")
-    offsets = np.zeros(len(tokens) + 1, np.int64)
-    np.cumsum(np.fromiter(map(len, tokens), np.int64, len(tokens)), out=offsets[1:])
-    return keys, offsets, np.fromiter(vocab.values(), np.int32, len(tokens))
-
-
-def _merges(serialized: str) -> tuple[bytes, int]:
-    """The JSON text from the model's merges list to the end, which the C parser reads up to the list's close, and a
-    bound on the number of merges it holds (one comma at least separates two)."""
-    start = serialized.index("[", serialized.index('"merges":', serialized.index('"model":')))
-    tail = serialized[start:]
-    return tail.encode(), tail.count(",") + 1
+def _model_json(backend: Tokenizer) -> tuple[bytes, int, int, int]:
+    """The backend's JSON, where its model's vocabulary object and merges list start in it, and a bound on the number
+    of merges (one comma at least separates two)."""
+    serialized = backend.to_str().encode()
+    model = serialized.index(b'"model":')
+    vocab_at = serialized.index(b'"vocab":', model)
+    merges_at = serialized.index(b'"merges":', model)
+    return serialized, vocab_at, merges_at, serialized.count(b",", merges_at) + 1
 
 
 class NativeChunkBpe:
@@ -356,18 +346,17 @@ def build_native_chunk_bpe(
     code, classes, matchers = _program(pattern)
     with tempfile.TemporaryDirectory(prefix="halo-native-chunk-bpe-") as directory:
         process, library = _compile(directory)
-        keys, offsets, ids = _vocabulary(backend, byte_level)
-        merges, nmerges = _merges(backend.to_str())
+        serialized, vocab_at, merges_at, nmerges = _model_json(backend)
         byte_of = np.full(512, -1, np.int16)
         for byte, char in byte_level.items():
             byte_of[ord(char)] = byte
         spaces = np.fromiter(map(ord, whitespace), np.uint32, len(whitespace))
         lib = _load(process, library)  # the library stays mapped once its file is gone
-    buffers = (code, classes, spaces, keys, offsets, ids, merges, byte_of)
+    buffers = (code, classes, spaces, byte_of)
     handle = lib.ncb_new(
-        code.ctypes.data, len(code), classes.ctypes.data, len(classes), spaces.ctypes.data, len(spaces), keys,
-        offsets.ctypes.data, ids.ctypes.data, len(ids), merges, len(merges), nmerges, byte_of.ctypes.data,
-        int(bool(backend.model.ignore_merges)), cache_limit,
+        code.ctypes.data, len(code), classes.ctypes.data, len(classes), spaces.ctypes.data, len(spaces), serialized,
+        len(serialized), vocab_at, backend.get_vocab_size(with_added_tokens=False), merges_at, nmerges,
+        byte_of.ctypes.data, int(bool(backend.model.ignore_merges)), cache_limit,
     )  # fmt: skip
     if not handle:
         raise NativeUnavailable("the vocabulary misses a byte or a merge names a token it lacks")

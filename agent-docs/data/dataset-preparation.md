@@ -113,8 +113,8 @@ identical ids.
 
 Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through ctypes by
 `native_chunk_bpe.py`). The batch map builds it in the process that forks its workers, so they inherit it compiled:
-`cc` builds the source into a temporary library, while the tokenizer's vocabulary and merges are read into its BPE
-tables. The regex runs in it as a backtracking program compiled from the pattern's stdlib parse, each class a
+`cc` builds the source into a temporary library while the tokenizer serializes, and the C side parses the model's
+vocabulary and merges from that JSON into its BPE tables. The regex runs in it as a backtracking program compiled from the pattern's stdlib parse, each class a
 one-character `regex` that gives the ASCII characters' masks and, for any other character, a mask Python teaches it.
 In one pass over a batch, the C encoder cuts every text and encodes each chunk it has not seen with the program and the
 BPE model; a chunk holding a character it was never taught, or one the program leaves unsplit, it hands back with its

@@ -9,21 +9,20 @@
 #include <string.h>
 
 // ---------------------------------------------------------------------------------------------------------------
-// A map from byte strings to int32 id runs, with open addressing; ncb_trim empties it past its entry limit, between
-// batches only.
+// A map from byte strings to int32 id runs, with open addressing. Each entry is one run of an int32 arena, its key
+// length, then its ids, then its key bytes, so a hit reads its slot and one place in the arena; ncb_trim empties a
+// table past its entry limit, between batches only.
 
 typedef struct {
-    uint64_t hash;
-    uint32_t key_off, key_len, ids_off, ids_len;
+    uint64_t hash;  // 0 marks an empty slot
+    uint32_t at, ids_len;  // where the entry starts in the arena, and its id count
 } slot_t;
 
 typedef struct {
     slot_t *slots;
     size_t cap, used, limit;
-    char *keys;
-    size_t keys_len, keys_cap;
-    int32_t *ids;
-    size_t ids_len, ids_cap;
+    int32_t *arena;
+    size_t arena_len, arena_cap;
 } table_t;
 
 static uint64_t hash_bytes(const char *p, size_t n) {
@@ -40,31 +39,35 @@ static uint64_t hash_bytes(const char *p, size_t n) {
     memcpy(&v, p, n);
     h = (h ^ v) * 0x94D049BB133111EBULL;
     h ^= h >> 29;
-    return h | 1;  // 0 marks an empty slot
+    return h | 1;
 }
+
+static const int32_t *slot_ids(const table_t *t, const slot_t *s) { return t->arena + s->at + 1; }
 
 static int table_init(table_t *t, size_t limit) {
     memset(t, 0, sizeof *t);
     t->cap = 1 << 16;
     t->limit = limit;
     t->slots = calloc(t->cap, sizeof(slot_t));
-    t->keys_cap = 1 << 20;
-    t->keys = malloc(t->keys_cap);
-    t->ids_cap = 1 << 18;
-    t->ids = malloc(t->ids_cap * sizeof(int32_t));
-    return t->slots && t->keys && t->ids ? 0 : -1;
+    t->arena_cap = 1 << 18;
+    t->arena = malloc(t->arena_cap * sizeof(int32_t));
+    return t->slots && t->arena ? 0 : -1;
 }
 
 static void table_clear(table_t *t) {
     memset(t->slots, 0, t->cap * sizeof(slot_t));
-    t->used = t->keys_len = t->ids_len = 0;
+    t->used = t->arena_len = 0;
 }
 
 static slot_t *table_find(const table_t *t, const char *k, size_t n, uint64_t h) {
     size_t m = t->cap - 1, i = h & m;
     for (;;) {
         slot_t *s = &t->slots[i];
-        if (!s->hash || (s->hash == h && s->key_len == n && !memcmp(t->keys + s->key_off, k, n))) return s;
+        if (!s->hash) return s;
+        if (s->hash == h) {
+            const int32_t *entry = t->arena + s->at;
+            if ((size_t)entry[0] == n && !memcmp(entry + 1 + s->ids_len, k, n)) return s;
+        }
         i = (i + 1) & m;
     }
 }
@@ -111,18 +114,16 @@ static slot_t *table_put(table_t *t, const char *k, size_t n, const int32_t *ids
     uint64_t h = hash_bytes(k, n);
     slot_t *s = table_find(t, k, n, h);
     if (s->hash) return s;
-    if (reserve((void **)&t->keys, &t->keys_cap, t->keys_len + n, 1) ||
-        reserve((void **)&t->ids, &t->ids_cap, t->ids_len + m, sizeof(int32_t)))
-        return NULL;
-    memcpy(t->keys + t->keys_len, k, n);
-    memcpy(t->ids + t->ids_len, ids, m * sizeof(int32_t));
+    size_t need = t->arena_len + 1 + m + (n + 3) / 4;
+    if (need > UINT32_MAX || reserve((void **)&t->arena, &t->arena_cap, need, sizeof(int32_t))) return NULL;
+    int32_t *entry = t->arena + t->arena_len;
+    entry[0] = (int32_t)n;
+    memcpy(entry + 1, ids, m * sizeof(int32_t));
+    memcpy(entry + 1 + m, k, n);
     s->hash = h;
-    s->key_off = (uint32_t)t->keys_len;
-    s->key_len = (uint32_t)n;
-    s->ids_off = (uint32_t)t->ids_len;
+    s->at = (uint32_t)t->arena_len;
     s->ids_len = (uint32_t)m;
-    t->keys_len += n;
-    t->ids_len += m;
+    t->arena_len = need;
     t->used++;
     return s;
 }
@@ -148,6 +149,11 @@ typedef struct {
 } char_classes_t;
 
 typedef struct {
+    uint64_t key;
+    int32_t rank, id;  // rank -1 marks an empty slot
+} merge_t;
+
+typedef struct {
     table_t chunks, pieces, vocab;
     int32_t *code;
     uint64_t *classes;
@@ -157,9 +163,7 @@ typedef struct {
     size_t backtrack_cap;
     int32_t *scratch;
     size_t scratch_cap;
-    // Merges: (left id, right id) -> rank and merged id, open addressing; rank -1 marks an empty slot.
-    uint64_t *merge_keys;
-    int32_t *merge_ranks, *merge_ids;
+    merge_t *merges;  // (left id, right id) -> rank and merged id, open addressing
     size_t merge_cap;
     int32_t byte_ids[256];
     int ignore_merges;
@@ -187,6 +191,13 @@ static uint32_t decode(const unsigned char *s, size_t p, size_t *width) {
     *width = 4;
     return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[p + 1] & 0x3F) << 12) | ((uint32_t)(s[p + 2] & 0x3F) << 6) |
            (s[p + 3] & 0x3F);
+}
+
+// The code point that ends just before s[i] (i > 0) of valid UTF-8.
+static uint32_t last_char(const unsigned char *s, size_t i) {
+    size_t p = i - 1, width;
+    while (p && (s[p] & 0xC0) == 0x80) p--;
+    return decode(s, p, &width);
 }
 
 static size_t char_slot(const encoder_t *e, uint32_t cp) {
@@ -270,7 +281,7 @@ static long split_chunk(encoder_t *e, const unsigned char *s, size_t n, uint32_t
 
 static size_t merge_slot(const encoder_t *e, uint64_t key) {
     size_t m = e->merge_cap - 1, i = mix64(key) & m;
-    while (e->merge_ranks[i] >= 0 && e->merge_keys[i] != key) i = (i + 1) & m;
+    while (e->merges[i].rank >= 0 && e->merges[i].key != key) i = (i + 1) & m;
     return i;
 }
 
@@ -280,7 +291,7 @@ static size_t bpe_word(encoder_t *e, const unsigned char *w, size_t n, int32_t *
     if (e->ignore_merges) {
         slot_t *s = table_find(&e->vocab, (const char *)w, n, hash_bytes((const char *)w, n));
         if (s->hash) {
-            out[0] = e->vocab.ids[s->ids_off];
+            out[0] = slot_ids(&e->vocab, s)[0];
             return 1;
         }
     }
@@ -290,10 +301,10 @@ static size_t bpe_word(encoder_t *e, const unsigned char *w, size_t n, int32_t *
         int32_t best = INT32_MAX, merged = 0;
         size_t at = 0;
         for (size_t i = 0; i + 1 < k; i++) {
-            size_t slot = merge_slot(e, pair_key(out[i], out[i + 1]));
-            if (e->merge_ranks[slot] >= 0 && e->merge_ranks[slot] < best) {
-                best = e->merge_ranks[slot];
-                merged = e->merge_ids[slot];
+            const merge_t *pair = &e->merges[merge_slot(e, pair_key(out[i], out[i + 1]))];
+            if (pair->rank >= 0 && pair->rank < best) {
+                best = pair->rank;
+                merged = pair->id;
                 at = i;
             }
         }
@@ -305,8 +316,9 @@ static size_t bpe_word(encoder_t *e, const unsigned char *w, size_t n, int32_t *
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Merges from the tokenizer's JSON, a list of "left right" strings or of [left, right] pairs whose tokens are
-// ByteLevel characters; byte_of maps such a code point back to its byte (-1: not a ByteLevel character).
+// The vocabulary and merges from the tokenizer's JSON: an object of token -> id, and a list of "left right" strings
+// or of [left, right] pairs, whose tokens are ByteLevel characters; byte_of maps such a code point back to its byte
+// (-1: not a ByteLevel character).
 
 static long json_string(const char *s, size_t n, size_t *pos, const int16_t *byte_of, unsigned char *out, size_t cap,
                         long *split_at) {
@@ -354,7 +366,31 @@ static long json_string(const char *s, size_t n, size_t *pos, const int16_t *byt
 
 static int32_t vocab_id(const encoder_t *e, const unsigned char *k, size_t n) {
     slot_t *s = table_find(&e->vocab, (const char *)k, n, hash_bytes((const char *)k, n));
-    return s->hash ? e->vocab.ids[s->ids_off] : -1;
+    return s->hash ? slot_ids(&e->vocab, s)[0] : -1;
+}
+
+static int add_vocab(encoder_t *e, const char *s, size_t n, const int16_t *byte_of) {
+    size_t i = 0;
+    unsigned char *key = malloc(n);
+    while (i < n && s[i] != '{') i++;
+    for (i++; key && i < n;) {
+        while (i < n && (s[i] == ' ' || s[i] == ',' || s[i] == '\n')) i++;
+        if (i < n && s[i] == '}') {
+            free(key);
+            return 0;
+        }
+        long split_at, len = json_string(s, n, &i, byte_of, key, n, &split_at);
+        if (len <= 0 || split_at >= 0) break;  // a raw space is no ByteLevel character
+        while (i < n && (s[i] == ' ' || s[i] == ':')) i++;
+        int64_t id = 0;
+        size_t digits = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9' && id <= INT32_MAX) id = id * 10 + (s[i++] - '0');
+        if (i == digits || id > INT32_MAX) break;
+        int32_t value = (int32_t)id;
+        if (!table_put(&e->vocab, (const char *)key, (size_t)len, &value, 1)) break;
+    }
+    free(key);
+    return -1;
 }
 
 static int add_merges(encoder_t *e, const char *s, size_t n, const int16_t *byte_of) {
@@ -386,11 +422,11 @@ static int add_merges(encoder_t *e, const char *s, size_t n, const int16_t *byte
         memcpy(left + nl, right, (size_t)nr);
         int32_t merged = vocab_id(e, left, (size_t)(nl + nr));
         if (a < 0 || b < 0 || merged < 0) return -1;
-        size_t slot = merge_slot(e, pair_key(a, b));
-        if (e->merge_ranks[slot] < 0) {  // a repeated pair keeps its first rank
-            e->merge_keys[slot] = pair_key(a, b);
-            e->merge_ranks[slot] = (int32_t)rank;
-            e->merge_ids[slot] = merged;
+        merge_t *pair = &e->merges[merge_slot(e, pair_key(a, b))];
+        if (pair->rank < 0) {  // a repeated pair keeps its first rank
+            pair->key = pair_key(a, b);
+            pair->rank = (int32_t)rank;
+            pair->id = merged;
         }
         rank++;
     }
@@ -409,8 +445,7 @@ static int is_space(const encoder_t *e, uint32_t cp) {
 
 static void table_free(table_t *t) {
     free(t->slots);
-    free(t->keys);
-    free(t->ids);
+    free(t->arena);
 }
 
 static void encoder_free(encoder_t *e) {
@@ -423,19 +458,17 @@ static void encoder_free(encoder_t *e) {
     free(e->spaces);
     free(e->backtrack);
     free(e->scratch);
-    free(e->merge_keys);
-    free(e->merge_ranks);
-    free(e->merge_ids);
+    free(e->merges);
     free(e);
 }
 
 // code: ncode (op, a, b) triples; classes: nclasses pairs of 64-bit masks; spaces: every code point str.isspace takes;
-// vocab: raw-byte keys blob with offsets[nvocab + 1] and ids; merges: the JSON text of the model's merges list;
-// byte_of: 512 entries mapping a ByteLevel code point to its byte. Returns NULL when a table cannot be built.
+// json: the tokenizer's JSON, whose model vocabulary object starts at vocab_at and merges list at merges_at, with
+// nvocab tokens and at most nmerges merges; byte_of: 512 entries mapping a ByteLevel code point to its byte. Returns
+// NULL when a table cannot be built.
 encoder_t *ncb_new(const int32_t *code, long ncode, const uint64_t *classes, long nclasses, const uint32_t *spaces,
-                   long nspaces, const char *vocab_keys, const int64_t *vocab_offsets, const int32_t *vocab_ids,
-                   long nvocab, const char *merges, long merges_len, long nmerges, const int16_t *byte_of,
-                   int ignore_merges, long cache_limit) {
+                   long nspaces, const char *json, long json_len, long vocab_at, long nvocab, long merges_at,
+                   long nmerges, const int16_t *byte_of, int ignore_merges, long cache_limit) {
     encoder_t *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     if (table_init(&e->chunks, (size_t)cache_limit) || table_init(&e->pieces, (size_t)cache_limit) ||
@@ -457,22 +490,19 @@ encoder_t *ncb_new(const int32_t *code, long ncode, const uint64_t *classes, lon
         if (spaces[i] < 128) e->ascii_spaces[spaces[i] >> 6] |= 1ULL << (spaces[i] & 63);
         else e->spaces[e->nspaces++] = spaces[i];
     }
-    for (long i = 0; i < nvocab; i++) {
-        size_t len = (size_t)(vocab_offsets[i + 1] - vocab_offsets[i]);
-        if (!table_put(&e->vocab, vocab_keys + vocab_offsets[i], len, vocab_ids + i, 1)) goto fail;
-    }
+    while (e->vocab.cap < (size_t)nvocab * 2 + 2)
+        if (table_grow(&e->vocab)) goto fail;
+    if (add_vocab(e, json + vocab_at, (size_t)(json_len - vocab_at), byte_of)) goto fail;
     for (int b = 0; b < 256; b++) {
         unsigned char c = (unsigned char)b;
         if ((e->byte_ids[b] = vocab_id(e, &c, 1)) < 0) goto fail;
     }
     e->merge_cap = 1;
     while (e->merge_cap < (size_t)nmerges * 2 + 2) e->merge_cap <<= 1;
-    e->merge_keys = malloc(e->merge_cap * sizeof(uint64_t));
-    e->merge_ranks = malloc(e->merge_cap * sizeof(int32_t));
-    e->merge_ids = malloc(e->merge_cap * sizeof(int32_t));
-    if (!e->merge_keys || !e->merge_ranks || !e->merge_ids) goto fail;
-    memset(e->merge_ranks, 0xFF, e->merge_cap * sizeof(int32_t));
-    if (add_merges(e, merges, (size_t)merges_len, byte_of)) goto fail;
+    e->merges = malloc(e->merge_cap * sizeof(merge_t));
+    if (!e->merges) goto fail;
+    for (size_t i = 0; i < e->merge_cap; i++) e->merges[i].rank = -1;
+    if (add_merges(e, json + merges_at, (size_t)(json_len - merges_at), byte_of)) goto fail;
     e->ignore_merges = ignore_merges;
     return e;
 fail:
@@ -523,8 +553,8 @@ int ncb_put_chunk(encoder_t *e, const char *k, size_t n, const int32_t *ids, siz
 }
 
 // A chunk's cached slot, building it from the program and the BPE; NULL when Python must encode it.
-static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n) {
-    slot_t *s = table_find(&e->chunks, k, n, hash_bytes(k, n));
+static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n, uint64_t h) {
+    slot_t *s = table_find(&e->chunks, k, n, h);
     if (s->hash) return s;
     uint32_t ends[MAX_PIECES];
     long npieces = split_chunk(e, (const unsigned char *)k, n, ends);
@@ -539,12 +569,26 @@ static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n) {
             size_t m = bpe_word(e, (const unsigned char *)k + begin, len, ids);
             if (!(p = table_put(&e->pieces, k + begin, len, ids, m))) return NULL;
         }
-        memcpy(e->scratch + written, e->pieces.ids + p->ids_off, p->ids_len * sizeof(int32_t));
+        memcpy(e->scratch + written, slot_ids(&e->pieces, p), p->ids_len * sizeof(int32_t));
         written += p->ids_len;
         begin = ends[q];
     }
     return table_put(&e->chunks, k, n, e->scratch, written);
 }
+
+// The next place at or past *from where a text of n bytes is cut: before a space that follows a non-space; n when none.
+static size_t next_cut(const encoder_t *e, const unsigned char *s, size_t n, size_t *from) {
+    for (;;) {
+        const unsigned char *space = *from < n ? memchr(s + *from, ' ', n - *from) : NULL;
+        if (!space) return *from = n;
+        size_t i = (size_t)(space - s);
+        *from = i + 1;
+        if (i && !is_space(e, last_char(s, i))) return i;
+    }
+}
+
+// Chunks looked up together, so the slots and entries of a block load while the block before it is copied.
+#define BLOCK 32
 
 // One pass over texts, a UTF-8 blob cut at offsets[ntexts + 1], cutting each before every space that follows a
 // non-space; a text with skip set is passed over. It writes each text's ids to out and their count to lengths, and
@@ -561,36 +605,46 @@ long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntex
             continue;
         }
         const unsigned char *s = (const unsigned char *)blob + base;
-        size_t start = 0, i = 0;
-        uint32_t previous = 0;
-        int have_previous = 0;
-        while (i <= n) {
-            if (i == n || (s[i] == ' ' && have_previous && !is_space(e, previous))) {
-                size_t len = i - start;
-                if (len) {
-                    slot_t *slot = chunk_slot(e, blob + base + start, len);
-                    if (!slot) {
-                        if (nreq < requests_cap) {
-                            uint32_t *r = requests + 4 * nreq;
-                            r[0] = (uint32_t)t;
-                            r[1] = (uint32_t)(written - before);
-                            r[2] = (uint32_t)start;
-                            r[3] = (uint32_t)len;
-                        }
-                        nreq++;
-                    } else {
-                        if (written + slot->ids_len > out_cap) return -2;
-                        memcpy(out + written, e->chunks.ids + slot->ids_off, slot->ids_len * sizeof(int32_t));
-                        written += slot->ids_len;
-                    }
+        size_t start = 0, from = 0;
+        int ended = 0;
+        while (!ended) {
+            size_t begins[BLOCK], lens[BLOCK], count = 0;
+            uint64_t hashes[BLOCK];
+            while (count < BLOCK && !ended) {
+                size_t i = next_cut(e, s, n, &from);
+                ended = i == n;
+                if (i > start) {
+                    begins[count] = start;
+                    lens[count++] = i - start;
                 }
                 start = i;
-                if (i == n) break;
             }
-            size_t width;
-            previous = decode(s, i, &width);
-            have_previous = 1;
-            i += width;
+            size_t mask = e->chunks.cap - 1;
+            for (size_t j = 0; j < count; j++) {
+                hashes[j] = hash_bytes((const char *)s + begins[j], lens[j]);
+                __builtin_prefetch(&e->chunks.slots[hashes[j] & mask]);
+            }
+            for (size_t j = 0; j < count; j++) {
+                const slot_t *slot = &e->chunks.slots[hashes[j] & mask];
+                if (slot->hash) __builtin_prefetch(e->chunks.arena + slot->at);
+            }
+            for (size_t j = 0; j < count; j++) {
+                slot_t *slot = chunk_slot(e, blob + base + begins[j], lens[j], hashes[j]);
+                if (!slot) {
+                    if (nreq < requests_cap) {
+                        uint32_t *r = requests + 4 * nreq;
+                        r[0] = (uint32_t)t;
+                        r[1] = (uint32_t)(written - before);
+                        r[2] = (uint32_t)begins[j];
+                        r[3] = (uint32_t)lens[j];
+                    }
+                    nreq++;
+                } else {
+                    if (written + slot->ids_len > out_cap) return -2;
+                    memcpy(out + written, slot_ids(&e->chunks, slot), slot->ids_len * sizeof(int32_t));
+                    written += slot->ids_len;
+                }
+            }
         }
         lengths[t] = (int64_t)(written - before);
     }
