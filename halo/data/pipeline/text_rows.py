@@ -208,6 +208,13 @@ def _uses_stock_fast_encode(tokenizer: Any) -> bool:
     )
 
 
+def _sync_special_tokens(tokenizer: PreTrainedTokenizerFast) -> None:
+    """The backend's special-token mode set as the tokenizer's call sets it, which the chunk cache is built for."""
+    backend = tokenizer.backend_tokenizer
+    if backend.encode_special_tokens != tokenizer.split_special_tokens:
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+
+
 def _encode_documents(tokenizer: Any, texts: list[str]) -> list[bytes]:
     """``tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]`` as :func:`int32_ids` bytes. A
     stock fast tokenizer encodes through its backend's ``encode_batch_fast``, which skips the character offsets nothing
@@ -224,12 +231,11 @@ def _encode_documents(tokenizer: Any, texts: list[str]) -> list[bytes]:
         pad_to_multiple_of=None,
         padding_side=None,
     )
-    backend = tokenizer.backend_tokenizer
-    if backend.encode_special_tokens != tokenizer.split_special_tokens:
-        backend.encode_special_tokens = tokenizer.split_special_tokens
+    _sync_special_tokens(tokenizer)
     chunk_cached = find_chunk_cached_bpe(tokenizer)
     if chunk_cached is not None:
         return chunk_cached.encode(texts)
+    backend = tokenizer.backend_tokenizer
     return [int32_ids(encoding.ids) for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
@@ -244,6 +250,10 @@ def build_text_batch_processor(
     :func:`~halo.data.pipeline.rejected_rows.is_valid_example` keeps (on these all-ones rows, the non-empty ones), so
     the split needs no filter pass."""
     eos_id = tokenizer.eos_token_id if append_eos else None
+    if _uses_stock_fast_encode(tokenizer):
+        # Built in the process that forks the map's workers, so each inherits the compiled encoder and its tables.
+        _sync_special_tokens(tokenizer)
+        find_chunk_cached_bpe(tokenizer)
 
     def process_batch(batch: dict[str, Any]) -> pa.Table:
         # A missing text column has the same outcome as a missing field in every row.

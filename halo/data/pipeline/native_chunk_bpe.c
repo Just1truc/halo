@@ -1,0 +1,532 @@
+// The chunk-cached encoder of halo/data/pipeline/chunk_cached_bpe.py in C, compiled when a map first encodes with it
+// (native_chunk_bpe.py). It cuts each text into chunks, reads cached chunk ids, and splits an ASCII chunk it has not
+// seen with a backtracking program compiled from the pre-tokenizer's regex, then runs the BPE model on each new piece.
+// A chunk it cannot encode is handed back to Python by the scan, which caches its ids before the encode.
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------------------------------------------
+// A map from byte strings to int32 id runs, with open addressing; ncb_trim empties it past its entry limit, between
+// batches only, so a chunk Python puts during a batch's scan is still there for its encode.
+
+typedef struct {
+    uint64_t hash;
+    uint32_t key_off, key_len, ids_off, ids_len;
+} slot_t;
+
+typedef struct {
+    slot_t *slots;
+    size_t cap, used, limit;
+    char *keys;
+    size_t keys_len, keys_cap;
+    int32_t *ids;
+    size_t ids_len, ids_cap;
+} table_t;
+
+static uint64_t hash_bytes(const char *p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ n;
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        h = (h ^ v) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31;
+        p += 8;
+        n -= 8;
+    }
+    uint64_t v = 0;
+    memcpy(&v, p, n);
+    h = (h ^ v) * 0x94D049BB133111EBULL;
+    h ^= h >> 29;
+    return h | 1;  // 0 marks an empty slot
+}
+
+static int table_init(table_t *t, size_t limit) {
+    memset(t, 0, sizeof *t);
+    t->cap = 1 << 16;
+    t->limit = limit;
+    t->slots = calloc(t->cap, sizeof(slot_t));
+    t->keys_cap = 1 << 20;
+    t->keys = malloc(t->keys_cap);
+    t->ids_cap = 1 << 18;
+    t->ids = malloc(t->ids_cap * sizeof(int32_t));
+    return t->slots && t->keys && t->ids ? 0 : -1;
+}
+
+static void table_clear(table_t *t) {
+    memset(t->slots, 0, t->cap * sizeof(slot_t));
+    t->used = t->keys_len = t->ids_len = 0;
+}
+
+static slot_t *table_find(const table_t *t, const char *k, size_t n, uint64_t h) {
+    size_t m = t->cap - 1, i = h & m;
+    for (;;) {
+        slot_t *s = &t->slots[i];
+        if (!s->hash || (s->hash == h && s->key_len == n && !memcmp(t->keys + s->key_off, k, n))) return s;
+        i = (i + 1) & m;
+    }
+}
+
+static int table_grow(table_t *t) {
+    size_t old = t->cap;
+    slot_t *previous = t->slots, *slots = calloc(old * 2, sizeof(slot_t));
+    if (!slots) return -1;
+    t->cap = old * 2;
+    t->slots = slots;
+    for (size_t i = 0; i < old; i++) {
+        if (!previous[i].hash) continue;
+        size_t m = t->cap - 1, j = previous[i].hash & m;
+        while (t->slots[j].hash) j = (j + 1) & m;
+        t->slots[j] = previous[i];
+    }
+    free(previous);
+    return 0;
+}
+
+static int reserve(void **buffer, size_t *cap, size_t need, size_t unit) {
+    if (need <= *cap) return 0;
+    size_t grown = *cap;
+    while (grown < need) grown <<= 1;
+    void *moved = realloc(*buffer, grown * unit);
+    if (!moved) return -1;
+    *buffer = moved;
+    *cap = grown;
+    return 0;
+}
+
+// The slot holding k, inserted with ids when absent; NULL when memory runs out.
+static slot_t *table_put(table_t *t, const char *k, size_t n, const int32_t *ids, size_t m) {
+    if ((t->used + 1) * 2 > t->cap && table_grow(t)) return NULL;
+    uint64_t h = hash_bytes(k, n);
+    slot_t *s = table_find(t, k, n, h);
+    if (s->hash) return s;
+    if (reserve((void **)&t->keys, &t->keys_cap, t->keys_len + n, 1) ||
+        reserve((void **)&t->ids, &t->ids_cap, t->ids_len + m, sizeof(int32_t)))
+        return NULL;
+    memcpy(t->keys + t->keys_len, k, n);
+    memcpy(t->ids + t->ids_len, ids, m * sizeof(int32_t));
+    s->hash = h;
+    s->key_off = (uint32_t)t->keys_len;
+    s->key_len = (uint32_t)n;
+    s->ids_off = (uint32_t)t->ids_len;
+    s->ids_len = (uint32_t)m;
+    t->keys_len += n;
+    t->ids_len += m;
+    t->used++;
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The pre-tokenizer regex on ASCII text: a backtracking program whose instructions are (op, a, b) triples.
+// CLASS k: the next byte is in class k. SPLIT a b: run a, and b on failure. JMP a. MATCH. LOOKNOT k: the next byte is
+// absent or outside class k. LOOK k: the next byte is in class k. Classes are 128-bit masks over ASCII.
+
+enum { OP_CLASS, OP_SPLIT, OP_JMP, OP_MATCH, OP_LOOKNOT, OP_LOOK };
+
+// Pieces of one chunk at most, and bytes of one piece the BPE runs on; a longer chunk or piece goes to Python.
+#define MAX_PIECES 512
+#define MAX_PIECE_BYTES 512
+
+typedef struct {
+    table_t chunks, pieces, vocab;
+    int32_t *code;
+    uint64_t *classes;
+    int32_t *backtrack;
+    size_t backtrack_cap;
+    int32_t *scratch;
+    size_t scratch_cap;
+    // Merges: (left id, right id) -> rank and merged id, open addressing; rank -1 marks an empty slot.
+    uint64_t *merge_keys;
+    int32_t *merge_ranks, *merge_ids;
+    size_t merge_cap;
+    int32_t byte_ids[256];
+    int ignore_merges;
+    // Whitespace code points past ASCII, which str.isspace accepts; ASCII ones are a mask.
+    uint32_t *spaces;
+    size_t nspaces;
+    uint64_t ascii_spaces[2];
+} encoder_t;
+
+static int in_class(const encoder_t *e, int32_t k, unsigned char c) {
+    return c < 128 && ((e->classes[2 * k + (c >> 6)] >> (c & 63)) & 1);
+}
+
+// The end of the first match at pos, leftmost-first as the backtracking engines take it; -1 when none matches.
+static long program_match(encoder_t *e, const unsigned char *s, size_t n, size_t pos) {
+    size_t depth = 0, p = pos;
+    int32_t pc = 0;
+    for (;;) {
+        const int32_t *ins = e->code + 3 * pc;
+        switch (ins[0]) {
+            case OP_CLASS:
+                if (p < n && in_class(e, ins[1], s[p])) {
+                    p++;
+                    pc++;
+                    continue;
+                }
+                break;
+            case OP_SPLIT:
+                if (reserve((void **)&e->backtrack, &e->backtrack_cap, depth + 2, sizeof(int32_t))) return -2;
+                e->backtrack[depth++] = ins[2];
+                e->backtrack[depth++] = (int32_t)p;
+                pc = ins[1];
+                continue;
+            case OP_JMP:
+                pc = ins[1];
+                continue;
+            case OP_MATCH:
+                return (long)p;
+            case OP_LOOKNOT:
+                if (!(p < n && in_class(e, ins[1], s[p]))) {
+                    pc++;
+                    continue;
+                }
+                break;
+            case OP_LOOK:
+                if (p < n && in_class(e, ins[1], s[p])) {
+                    pc++;
+                    continue;
+                }
+                break;
+        }
+        if (!depth) return -1;
+        p = (size_t)e->backtrack[--depth];
+        pc = e->backtrack[--depth];
+    }
+}
+
+// The end of each piece of an ASCII chunk, its isolated split; -1 when a run is left unmatched or the split is long.
+static long split_ascii(encoder_t *e, const unsigned char *s, size_t n, uint32_t *ends) {
+    size_t pos = 0, k = 0;
+    while (pos < n) {
+        long end = program_match(e, s, n, pos);
+        if (end <= (long)pos || k == MAX_PIECES) return -1;
+        ends[k++] = (uint32_t)end;
+        pos = (size_t)end;
+    }
+    return (long)k;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// BPE: a word in the vocabulary is its own id when merges are ignored; otherwise the lowest-ranked adjacent pair is
+// merged, the leftmost on a tie, until no pair merges.
+
+static uint64_t mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDULL;
+    x ^= x >> 33;
+    x *= 0xC4CEB9FE1A85EC53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static size_t merge_slot(const encoder_t *e, uint64_t key) {
+    size_t m = e->merge_cap - 1, i = mix64(key) & m;
+    while (e->merge_ranks[i] >= 0 && e->merge_keys[i] != key) i = (i + 1) & m;
+    return i;
+}
+
+static uint64_t pair_key(int32_t left, int32_t right) { return ((uint64_t)(uint32_t)left << 32) | (uint32_t)right; }
+
+static size_t bpe_word(encoder_t *e, const unsigned char *w, size_t n, int32_t *out) {
+    if (e->ignore_merges) {
+        slot_t *s = table_find(&e->vocab, (const char *)w, n, hash_bytes((const char *)w, n));
+        if (s->hash) {
+            out[0] = e->vocab.ids[s->ids_off];
+            return 1;
+        }
+    }
+    size_t k = n;
+    for (size_t i = 0; i < n; i++) out[i] = e->byte_ids[w[i]];
+    for (;;) {
+        int32_t best = INT32_MAX, merged = 0;
+        size_t at = 0;
+        for (size_t i = 0; i + 1 < k; i++) {
+            size_t slot = merge_slot(e, pair_key(out[i], out[i + 1]));
+            if (e->merge_ranks[slot] >= 0 && e->merge_ranks[slot] < best) {
+                best = e->merge_ranks[slot];
+                merged = e->merge_ids[slot];
+                at = i;
+            }
+        }
+        if (best == INT32_MAX) return k;
+        out[at] = merged;
+        memmove(out + at + 1, out + at + 2, (k - at - 2) * sizeof(int32_t));
+        k--;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Merges from the tokenizer's JSON, a list of "left right" strings or of [left, right] pairs whose tokens are
+// ByteLevel characters; byte_of maps such a code point back to its byte (-1: not a ByteLevel character).
+
+static long json_string(const char *s, size_t n, size_t *pos, const int16_t *byte_of, unsigned char *out, size_t cap,
+                        long *split_at) {
+    size_t i = *pos, k = 0;
+    if (i >= n || s[i] != '"') return -1;
+    i++;
+    *split_at = -1;
+    while (i < n && s[i] != '"') {
+        uint32_t cp;
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\\') {
+            if (i + 1 >= n) return -1;
+            char x = s[i + 1];
+            i += 2;
+            if (x == 'u') {
+                if (i + 4 > n) return -1;
+                cp = (uint32_t)strtoul((char[5]){s[i], s[i + 1], s[i + 2], s[i + 3], 0}, NULL, 16);
+                i += 4;
+            } else {
+                cp = x == 'n' ? '\n' : x == 't' ? '\t' : x == 'r' ? '\r' : x == 'b' ? '\b' : x == 'f' ? '\f' : (unsigned char)x;
+            }
+        } else if (c < 0x80) {
+            cp = c;
+            i++;
+        } else if (c < 0xE0) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F);
+            i += 2;
+        } else if (c < 0xF0) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+            i += 3;
+        } else {
+            return -1;
+        }
+        if (cp == ' ') {
+            *split_at = (long)k;
+            continue;
+        }
+        if (cp >= 512 || byte_of[cp] < 0 || k == cap) return -1;
+        out[k++] = (unsigned char)byte_of[cp];
+    }
+    if (i >= n) return -1;
+    *pos = i + 1;
+    return (long)k;
+}
+
+static int32_t vocab_id(const encoder_t *e, const unsigned char *k, size_t n) {
+    slot_t *s = table_find(&e->vocab, (const char *)k, n, hash_bytes((const char *)k, n));
+    return s->hash ? e->vocab.ids[s->ids_off] : -1;
+}
+
+static int add_merges(encoder_t *e, const char *s, size_t n, const int16_t *byte_of) {
+    size_t i = 0;
+    long rank = 0;
+    unsigned char left[MAX_PIECE_BYTES * 2], right[MAX_PIECE_BYTES];
+    while (i < n && s[i] != '[') i++;
+    for (i++; i < n;) {
+        while (i < n && (s[i] == ' ' || s[i] == ',' || s[i] == '\n')) i++;
+        if (i >= n) return -1;
+        if (s[i] == ']') return 0;
+        long nl, nr, split_at, unused;
+        if (s[i] == '[') {
+            i++;
+            nl = json_string(s, n, &i, byte_of, left, MAX_PIECE_BYTES, &unused);
+            while (i < n && (s[i] == ' ' || s[i] == ',')) i++;
+            nr = json_string(s, n, &i, byte_of, right, MAX_PIECE_BYTES, &unused);
+            while (i < n && s[i] != ']') i++;
+            i++;
+        } else {
+            long all = json_string(s, n, &i, byte_of, left, MAX_PIECE_BYTES * 2, &split_at);
+            if (all < 0 || split_at < 0) return -1;
+            nl = split_at;
+            nr = all - split_at;
+            memcpy(right, left + nl, (size_t)nr);
+        }
+        if (nl <= 0 || nr <= 0 || nl + nr > MAX_PIECE_BYTES * 2) return -1;
+        int32_t a = vocab_id(e, left, (size_t)nl), b = vocab_id(e, right, (size_t)nr);
+        memcpy(left + nl, right, (size_t)nr);
+        int32_t merged = vocab_id(e, left, (size_t)(nl + nr));
+        if (a < 0 || b < 0 || merged < 0) return -1;
+        size_t slot = merge_slot(e, pair_key(a, b));
+        if (e->merge_ranks[slot] < 0) {  // a repeated pair keeps its first rank
+            e->merge_keys[slot] = pair_key(a, b);
+            e->merge_ranks[slot] = (int32_t)rank;
+            e->merge_ids[slot] = merged;
+        }
+        rank++;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The exported API, called through ctypes.
+
+static int is_space(const encoder_t *e, uint32_t cp) {
+    if (cp < 128) return (e->ascii_spaces[cp >> 6] >> (cp & 63)) & 1;
+    for (size_t i = 0; i < e->nspaces; i++)
+        if (e->spaces[i] == cp) return 1;
+    return 0;
+}
+
+static void table_free(table_t *t) {
+    free(t->slots);
+    free(t->keys);
+    free(t->ids);
+}
+
+static void encoder_free(encoder_t *e) {
+    table_free(&e->chunks);
+    table_free(&e->pieces);
+    table_free(&e->vocab);
+    free(e->code);
+    free(e->classes);
+    free(e->spaces);
+    free(e->backtrack);
+    free(e->scratch);
+    free(e->merge_keys);
+    free(e->merge_ranks);
+    free(e->merge_ids);
+    free(e);
+}
+
+// code: ncode (op, a, b) triples; classes: nclasses pairs of 64-bit masks; spaces: every code point str.isspace takes;
+// vocab: raw-byte keys blob with offsets[nvocab + 1] and ids; merges: the JSON text of the model's merges list;
+// byte_of: 512 entries mapping a ByteLevel code point to its byte. Returns NULL when a table cannot be built.
+encoder_t *ncb_new(const int32_t *code, long ncode, const uint64_t *classes, long nclasses, const uint32_t *spaces,
+                   long nspaces, const char *vocab_keys, const int64_t *vocab_offsets, const int32_t *vocab_ids,
+                   long nvocab, const char *merges, long merges_len, long nmerges, const int16_t *byte_of,
+                   int ignore_merges, long cache_limit) {
+    encoder_t *e = calloc(1, sizeof *e);
+    if (!e) return NULL;
+    if (table_init(&e->chunks, (size_t)cache_limit) || table_init(&e->pieces, (size_t)cache_limit) ||
+        table_init(&e->vocab, (size_t)nvocab))
+        goto fail;
+    e->code = malloc((size_t)ncode * 3 * sizeof(int32_t));
+    e->classes = malloc((size_t)nclasses * 2 * sizeof(uint64_t));
+    e->spaces = malloc(((size_t)nspaces + 1) * sizeof(uint32_t));
+    e->backtrack_cap = 1 << 10;
+    e->backtrack = malloc(e->backtrack_cap * sizeof(int32_t));
+    e->scratch_cap = 1 << 12;
+    e->scratch = malloc(e->scratch_cap * sizeof(int32_t));
+    if (!e->code || !e->classes || !e->spaces || !e->backtrack || !e->scratch) goto fail;
+    memcpy(e->code, code, (size_t)ncode * 3 * sizeof(int32_t));
+    memcpy(e->classes, classes, (size_t)nclasses * 2 * sizeof(uint64_t));
+    for (long i = 0; i < nspaces; i++) {
+        if (spaces[i] < 128) e->ascii_spaces[spaces[i] >> 6] |= 1ULL << (spaces[i] & 63);
+        else e->spaces[e->nspaces++] = spaces[i];
+    }
+    for (long i = 0; i < nvocab; i++) {
+        size_t len = (size_t)(vocab_offsets[i + 1] - vocab_offsets[i]);
+        if (!table_put(&e->vocab, vocab_keys + vocab_offsets[i], len, vocab_ids + i, 1)) goto fail;
+    }
+    for (int b = 0; b < 256; b++) {
+        unsigned char c = (unsigned char)b;
+        if ((e->byte_ids[b] = vocab_id(e, &c, 1)) < 0) goto fail;
+    }
+    e->merge_cap = 1;
+    while (e->merge_cap < (size_t)nmerges * 2 + 2) e->merge_cap <<= 1;
+    e->merge_keys = malloc(e->merge_cap * sizeof(uint64_t));
+    e->merge_ranks = malloc(e->merge_cap * sizeof(int32_t));
+    e->merge_ids = malloc(e->merge_cap * sizeof(int32_t));
+    if (!e->merge_keys || !e->merge_ranks || !e->merge_ids) goto fail;
+    memset(e->merge_ranks, 0xFF, e->merge_cap * sizeof(int32_t));
+    if (add_merges(e, merges, (size_t)merges_len, byte_of)) goto fail;
+    e->ignore_merges = ignore_merges;
+    return e;
+fail:
+    encoder_free(e);
+    return NULL;
+}
+
+// The piece ends of one ASCII text, as the program splits it; -1 when a run is left unmatched.
+long ncb_split(encoder_t *e, const char *s, size_t n, uint32_t *ends) {
+    return split_ascii(e, (const unsigned char *)s, n, ends);
+}
+
+// The BPE ids of one raw-byte word, at most n of them.
+long ncb_bpe(encoder_t *e, const char *w, size_t n, int32_t *out) {
+    return n && n <= MAX_PIECE_BYTES ? (long)bpe_word(e, (const unsigned char *)w, n, out) : -1;
+}
+
+// Empties a cache that has reached its entry limit; called once before each batch.
+void ncb_trim(encoder_t *e) {
+    if (e->chunks.used >= e->chunks.limit) table_clear(&e->chunks);
+    if (e->pieces.used >= e->pieces.limit) table_clear(&e->pieces);
+}
+
+int ncb_put_chunk(encoder_t *e, const char *k, size_t n, const int32_t *ids, size_t m) {
+    return table_put(&e->chunks, k, n, ids, m) ? 0 : -1;
+}
+
+// A chunk's cached slot, building it from the program and the BPE when it is ASCII; NULL when Python must encode it.
+static slot_t *chunk_slot(encoder_t *e, const char *k, size_t n, int ascii) {
+    slot_t *s = table_find(&e->chunks, k, n, hash_bytes(k, n));
+    if (s->hash) return s;
+    if (!ascii) return NULL;
+    uint32_t ends[MAX_PIECES];
+    long npieces = split_ascii(e, (const unsigned char *)k, n, ends);
+    if (npieces < 0 || reserve((void **)&e->scratch, &e->scratch_cap, n, sizeof(int32_t))) return NULL;
+    size_t written = 0, begin = 0;
+    for (long q = 0; q < npieces; q++) {
+        size_t len = ends[q] - begin;
+        slot_t *p = table_find(&e->pieces, k + begin, len, hash_bytes(k + begin, len));
+        if (!p->hash) {
+            int32_t ids[MAX_PIECE_BYTES];
+            if (len > MAX_PIECE_BYTES) return NULL;
+            size_t m = bpe_word(e, (const unsigned char *)k + begin, len, ids);
+            if (!(p = table_put(&e->pieces, k + begin, len, ids, m))) return NULL;
+        }
+        memcpy(e->scratch + written, e->pieces.ids + p->ids_off, p->ids_len * sizeof(int32_t));
+        written += p->ids_len;
+        begin = ends[q];
+    }
+    return table_put(&e->chunks, k, n, e->scratch, written);
+}
+
+// One pass over texts, a UTF-8 blob cut at offsets[ntexts + 1], cutting each before every space that follows a
+// non-space; a text with skip set is passed over. With out NULL it records a (text, start, length) triple in
+// requests for each chunk Python must encode and returns their count; otherwise it writes the ids to out and each
+// text's count to lengths, and returns the total, -1 when a chunk is still missing, -2 when out is full.
+long ncb_batch(encoder_t *e, const char *blob, const int64_t *offsets, long ntexts, const uint8_t *skip, int32_t *out,
+               size_t out_cap, int64_t *lengths, uint32_t *requests, size_t requests_cap) {
+    size_t written = 0, nrequests = 0;
+    for (long t = 0; t < ntexts; t++) {
+        size_t base = (size_t)offsets[t], n = (size_t)(offsets[t + 1] - offsets[t]), before = written;
+        if (skip[t]) {
+            if (out) lengths[t] = 0;
+            continue;
+        }
+        const unsigned char *s = (const unsigned char *)blob + base;
+        size_t start = 0, i = 0;
+        uint32_t previous = 0;
+        int have_previous = 0, ascii = 1;
+        while (i <= n) {
+            if (i == n || (s[i] == ' ' && have_previous && !is_space(e, previous))) {
+                size_t len = i - start;
+                if (len) {
+                    slot_t *slot = chunk_slot(e, blob + base + start, len, ascii);
+                    if (!slot) {
+                        if (out) return -1;
+                        if (nrequests < requests_cap) {
+                            requests[3 * nrequests] = (uint32_t)t;
+                            requests[3 * nrequests + 1] = (uint32_t)start;
+                            requests[3 * nrequests + 2] = (uint32_t)len;
+                        }
+                        nrequests++;
+                    } else if (out) {
+                        if (written + slot->ids_len > out_cap) return -2;
+                        memcpy(out + written, e->chunks.ids + slot->ids_off, slot->ids_len * sizeof(int32_t));
+                        written += slot->ids_len;
+                    }
+                }
+                start = i;
+                ascii = 1;
+                if (i == n) break;
+            }
+            unsigned char c = s[i];
+            size_t width = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (width > 1) ascii = 0;
+            previous = width == 1   ? c
+                       : width == 2 ? ((uint32_t)(c & 0x1F) << 6) | (s[i + 1] & 0x3F)
+                       : width == 3 ? ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F)
+                                    : ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
+                                          ((uint32_t)(s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F);
+            have_previous = 1;
+            i += width;
+        }
+        if (out) lengths[t] = (int64_t)(written - before);
+    }
+    return out ? (long)written : (long)nrequests;
+}

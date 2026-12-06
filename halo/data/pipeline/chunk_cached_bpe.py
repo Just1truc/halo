@@ -13,8 +13,12 @@ import unicodedata
 import weakref
 from typing import Any, NamedTuple
 
+import numpy as np
 import regex
 from tokenizers import Tokenizer, models
+
+from halo.data.pipeline.native_chunk_bpe import NativeChunkBpe, NativeUnavailable, build_native_chunk_bpe
+from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,8 @@ _PROBE_TEXTS = (
 # This process's encoder per tokenizer, with the special-token mode it was built for (``None``: the tokenizer does
 # not qualify).
 _encoders: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+_native_off_warned: set[str] = set()
 
 
 class _BackendOnly(Exception):
@@ -373,10 +379,12 @@ class _ChunkIds(dict):
 
 class ChunkCachedBpe:
     """``backend.encode_batch_fast(texts, add_special_tokens=False)``'s ids as :func:`int32_ids` bytes per text, from
-    cached chunk ids where it can, so a text's ids are one join of its chunks' bytes."""
+    cached chunk ids where it can, so a text's ids are one join of its chunks' bytes. With ``native``, the C encoder
+    encodes each batch and hands back only the chunks it cannot split, which this encodes."""
 
-    def __init__(self, backend: Tokenizer, pattern: str):
+    def __init__(self, backend: Tokenizer, pattern: str, native: NativeChunkBpe | None = None):
         self._backend = backend
+        self._native = native
         extracted = [
             token.content
             for token in backend.get_added_tokens_decoder().values()
@@ -392,6 +400,8 @@ class ChunkCachedBpe:
         self._spaced_chunk_ids = _ChunkIds(splitter, ascii_splitter, piece_ids, " ").__getitem__
 
     def encode(self, texts: list[str]) -> list[bytes]:
+        if self._native is not None:
+            return self._encode_natively(texts)
         chunk_ids, spaced_chunk_ids = self._chunk_ids, self._spaced_chunk_ids
         cut, uncut, join, rest = _CHUNK_CUT.split, _SPACE_AFTER_WHITESPACE.search, b"".join, itertools.islice
         added = self._added_tokens.search if self._added_tokens is not None else None
@@ -414,6 +424,58 @@ class ChunkCachedBpe:
                 encoded[index] = int32_ids(encoding.ids)
         return encoded
 
+    def _encode_natively(self, texts: list[str]) -> list[bytes]:
+        native, added = self._native, self._added_tokens
+        skip = np.zeros(len(texts), np.uint8)
+        raws = []
+        for index, text in enumerate(texts):
+            try:
+                raws.append(text.encode())
+            except UnicodeEncodeError:  # a lone surrogate, which the backend refuses on its own terms
+                raws.append(b"")
+                skip[index] = 1
+            if added is not None and added.search(text):
+                skip[index] = 1
+        offsets = np.zeros(len(raws) + 1, np.int64)
+        np.cumsum(np.fromiter(map(len, raws), np.int64, len(raws)), out=offsets[1:])
+        blob = b"".join(raws)
+        native.trim()
+        more = True
+        while more:
+            requests, more = native.scan(blob, offsets, skip)
+            for text, start, length in requests:
+                if skip[text]:
+                    continue
+                chunk = blob[offsets[text] + start : offsets[text] + start + length]
+                try:
+                    native.put_chunk(chunk, self._chunk_ids(chunk.decode()))
+                except _BackendOnly:
+                    skip[text] = 1
+        ids, lengths = native.encode(blob, offsets, skip)
+        ends = np.cumsum(lengths).tolist()
+        encoded = [ids[end - length : end].tobytes() for end, length in zip(ends, lengths.tolist(), strict=True)]
+        refused = np.flatnonzero(skip).tolist()
+        if refused:
+            backend_ids = self._backend.encode_batch_fast([texts[i] for i in refused], add_special_tokens=False)
+            for index, encoding in zip(refused, backend_ids, strict=True):
+                encoded[index] = int32_ids(encoding.ids)
+        return encoded
+
+
+def _native_encoder(pattern: str, backend: Tokenizer) -> NativeChunkBpe | None:
+    """The C encoder for a qualifying backend, its program checked against ``regex`` on every ASCII character in
+    :data:`_ASCII_CONTEXTS`; None, warned once per reason, where the host or the pattern rules it out."""
+    try:
+        native = build_native_chunk_bpe(_ascii_classes(pattern), backend, _BYTE_LEVEL, _WHITESPACE, _CACHE_LIMIT)
+        splitter = regex.compile(pattern)
+        for probe in (context.format(c=char) for char in _ASCII for context in _ASCII_CONTEXTS):
+            if native.split(probe.encode()) != list(itertools.accumulate(map(len, splitter.findall(probe)))):
+                raise NativeUnavailable(f"its regex program splits {probe!r} otherwise than regex")
+    except NativeUnavailable as exc:
+        warn_once(logger, _native_off_warned, str(exc), "Raw-text chunk cache encodes in Python: %s", exc)
+        return None
+    return native
+
 
 def _build_chunk_cached_bpe(backend: Tokenizer) -> ChunkCachedBpe | None:
     pattern = _split_pattern(backend)
@@ -427,7 +489,7 @@ def _build_chunk_cached_bpe(backend: Tokenizer) -> ChunkCachedBpe | None:
     except (_UnsupportedPattern, regex.error) as exc:
         logger.debug("Raw-text chunk cache off for this pre-tokenizer: %s", exc)
         return None
-    encoder = ChunkCachedBpe(backend, pattern)
+    encoder = ChunkCachedBpe(backend, pattern, _native_encoder(pattern, backend))
     probes = backend.encode_batch_fast(list(_PROBE_TEXTS), add_special_tokens=False)
     expected = [int32_ids(encoding.ids) for encoding in probes]
     if encoder.encode(list(_PROBE_TEXTS)) != expected:

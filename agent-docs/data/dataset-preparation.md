@@ -111,6 +111,17 @@ leave unassigned (the two regex engines may class it differently), or a run the 
 On 20,000 FineWeb-Edu documents with gpt-oss-20b's tokenizer, the encode ran about 2× faster on one core, with
 identical ids.
 
+Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through ctypes by
+`native_chunk_bpe.py`). The batch map builds it in the process that forks its workers, so they inherit it compiled:
+`cc` builds the source into a temporary library, while the tokenizer's vocabulary and merges are read into its BPE
+tables. The regex runs in it as a backtracking program compiled from the pattern's stdlib parse, with each class spelled
+out by its ASCII members. The C encoder cuts every text, encodes each ASCII chunk it has not seen with the program and
+the BPE model, and hands each other chunk back to Python, which encodes and caches it as above. Its program must split
+every ASCII character in a set of contexts as `regex` does, and the encoder must still match the backend on the probe
+texts. A host without a compiler, or a pattern that uses a construct the program does not run (a possessive repeat, a
+lookahead past one character), keeps the Python cache with a one-time warning; the ids are the same either way. On the
+reference row's sample with eight workers, the C encoder cut the tokenize stage by about a third, its build included.
+
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
 That is `PADDED_SPAN_POLICY` (no end-of-sequence fallback), and `PACKED_SPAN_POLICY` under `--pack_sequences`, where a turn with no terminator anywhere, and no other role's turn after it, ends at the sequence end. Preprocessed and runtime training therefore see identical loss masks, image tokens included (masked after the span refill on both paths).
