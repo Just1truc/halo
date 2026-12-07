@@ -19,27 +19,46 @@ from halo.env import env_flag
 PRECISION = "tf32x3"
 # The backward's accumulations are order-independent, so their `atomic_add`s take relaxed ordering (the default
 # `acq_rel` emits a fence per atomic on the hot triangular reductions, ~1.7x the diagonal kernel for no gain).
-_WARPS = 4
-_STAGES = 1
-# Tile shapes. The diagonal backward keeps small blocks for registers; the state pass streams [P, N] tiles.
-_BM_BWD = 32
-_BS_BWD = 32
-_BK_BWD = 64
-_BM_OFF = 32
-_BS_STATE = 16
-_BK_STATE = 32
-_BP_STATE = 32
-_BN_STATE = 64
-_BM_FWD = 64
-_BS_FWD = 32
-_BK_FWD = 32
-_BM_FWD_OFF = 64
-_BS_FWD_STATE = 32
+# Each kernel's tile shapes with its ``num_warps``/``num_stages``, tunable per SM major; any other takes the default.
+# The diagonal backward keeps small blocks for registers; the state passes stream ``[P, N]`` tiles.
+DEFAULT_LAUNCH_CONFIG = {
+    "chunkstate": {"BS": 32, "num_warps": 4, "num_stages": 1},
+    "intra": {"BM": 64, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "state": {"BP": 32, "BN": 64, "num_warps": 4},
+    "off": {"BM": 64, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "bwd_off": {"BM": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "statepass": {"BP": 32, "BN": 64, "num_warps": 4},
+    "bwd_state": {"BS": 16, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "bwd_intra": {"BM": 32, "BS": 32, "BK": 64, "num_warps": 4, "num_stages": 1},
+}
+LAUNCH_CONFIGS: dict[int, dict[str, dict[str, int]]] = {
+    9: {
+        "chunkstate": {"BS": 32, "num_warps": 2, "num_stages": 1},
+        "intra": {"BM": 64, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 2},
+        "state": {"BP": 16, "BN": 64, "num_warps": 8},
+        "off": {"BM": 128, "BK": 32, "num_warps": 8, "num_stages": 3},
+        "statepass": {"BP": 16, "BN": 64, "num_warps": 8},
+        "bwd_state": {"BS": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
+    },
+}
 
 
 def mamba_scan_enabled() -> bool:
     """Whether the Triton scan replaces the eager body (``HALO_MAMBA_SCAN``, default on)."""
     return env_flag("HALO_MAMBA_SCAN", True)
+
+
+def launch_configs(device: torch.device) -> dict[str, dict[str, int]]:
+    """Each kernel's launch keywords on ``device``: its SM major's entries over the default."""
+    return DEFAULT_LAUNCH_CONFIG | LAUNCH_CONFIGS.get(torch.cuda.get_device_capability(device)[0], {})
+
+
+def _state_launch(config: dict[str, int], P: int, N: int) -> dict[str, int]:
+    """A state pass's launch keywords, each tile widened to the whole dimension where it does not divide it."""
+    return config | {
+        "BP": config["BP"] if P % config["BP"] == 0 else P,
+        "BN": config["BN"] if N % config["BN"] == 0 else N,
+    }
 
 
 @triton.jit
@@ -458,6 +477,7 @@ def mamba_scan_forward(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit
     )
     HPG = H // G
+    launch = launch_configs(X.device)
     YD = torch.empty_like(X)
     Gs = torch.empty((b, Cs, G, chunk_size, chunk_size), dtype=torch.float32, device=X.device)
     ST = torch.empty((b, Cs, H, P, N), dtype=torch.float32, device=X.device)
@@ -473,10 +493,8 @@ def mamba_scan_forward(
         G=G,
         HPG=HPG,
         P=P,
-        BS=_BS_FWD_STATE,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["chunkstate"],
     )
     _intra_kernel[(b * Cs, H)](
         Bm,
@@ -491,19 +509,12 @@ def mamba_scan_forward(
         G=G,
         HPG=HPG,
         P=P,
-        BM=_BM_FWD,
-        BS=_BS_FWD,
-        BK=_BK_FWD,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["intra"],
     )
     states = torch.empty_like(ST)
-    bp = _BP_STATE if P % _BP_STATE == 0 else P
-    bn = _BN_STATE if N % _BN_STATE == 0 else N
-    _state_kernel[(b * H, (P // bp) * (N // bn))](
-        ST, TOT, states, Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn, num_warps=_WARPS
-    )
+    state = _state_launch(launch["state"], P, N)
+    _state_kernel[(b * H, (P // state["BP"]) * (N // state["BN"]))](ST, TOT, states, Cs=Cs, H=H, P=P, N=N, **state)
     OUT = torch.empty_like(X)
     Qs = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=X.device)
     _off_kernel[(b * Cs, H)](
@@ -521,11 +532,8 @@ def mamba_scan_forward(
         G=G,
         HPG=HPG,
         P=P,
-        BM=_BM_FWD_OFF,
-        BK=_BK_FWD,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["off"],
     )
     out = OUT.reshape(b, -1, H, P)
     if return_g:
@@ -543,8 +551,7 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     )
     HPG = H // G
     dev = hidden.device
-    bp = _BP_STATE if P % _BP_STATE == 0 else P
-    bn = _BN_STATE if N % _BN_STATE == 0 else N
+    launch = launch_configs(dev)
     DY = dout.float().reshape(b, Cs, chunk_size, H, P).contiguous()
 
     dX = torch.zeros_like(X)
@@ -569,15 +576,13 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
         G=G,
         HPG=HPG,
         P=P,
-        BM=_BM_OFF,
-        BK=_BK_STATE,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["bwd_off"],
     )
     dst = torch.zeros_like(ST)
-    _bwd_statepass_kernel[(b * H, (P // bp) * (N // bn))](
-        dstart, ST, start, TOT, dst, dTOT, Cs=Cs, H=H, P=P, N=N, BP=bp, BN=bn, num_warps=_WARPS
+    statepass = _state_launch(launch["statepass"], P, N)
+    _bwd_statepass_kernel[(b * H, (P // statepass["BP"]) * (N // statepass["BN"]))](
+        dstart, ST, start, TOT, dst, dTOT, Cs=Cs, H=H, P=P, N=N, **statepass
     )
     _bwd_state_kernel[(b * Cs, H)](
         Bm,
@@ -595,11 +600,8 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
         G=G,
         HPG=HPG,
         P=P,
-        BS=_BS_STATE,
-        BK=_BK_STATE,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["bwd_state"],
     )
     _bwd_intra_kernel[(b * Cs, H)](
         Bm,
@@ -618,12 +620,8 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
         G=G,
         HPG=HPG,
         P=P,
-        BM=_BM_BWD,
-        BS=_BS_BWD,
-        BK=_BK_BWD,
         PREC=PRECISION,
-        num_warps=_WARPS,
-        num_stages=_STAGES,
+        **launch["bwd_intra"],
     )
 
     d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
