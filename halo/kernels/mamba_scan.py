@@ -33,12 +33,15 @@ DEFAULT_LAUNCH_CONFIG = {
 }
 LAUNCH_CONFIGS: dict[int, dict[str, dict[str, int]]] = {
     9: {
-        "chunkstate": {"BS": 32, "num_warps": 2, "num_stages": 1},
+        "chunkstate": {"BS": 32, "num_warps": 2, "num_stages": 4},
+        "cb": {"BM": 128, "BS": 32, "num_warps": 4, "num_stages": 1},
+        "intra": {"BM": 64, "BS": 32, "num_warps": 2, "num_stages": 4},
         "state": {"BP": 16, "BN": 64, "num_warps": 8},
         "off": {"BM": 128, "BK": 32, "num_warps": 8, "num_stages": 3},
+        "bwd_off": {"BM": 32, "num_warps": 2, "num_stages": 3},
         "statepass": {"BP": 16, "BN": 64, "num_warps": 8},
-        "bwd_dx": {"BS": 32, "BM": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
-        "bwd_dc": {"BM": 32, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
+        "bwd_dx": {"BS": 32, "BM": 16, "BK": 32, "num_warps": 4, "num_stages": 3},
+        "bwd_dc": {"BM": 32, "BS": 16, "BK": 32, "num_warps": 2, "num_stages": 3},
     },
 }
 
