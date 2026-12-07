@@ -1,6 +1,6 @@
-"""A Triton Mamba-2 chunked scan for Nemotron-H: the per-group state contractions, the intra-chunk diagonal and the
-off-diagonal output on tiled kernels, with a fused adjoint, on CUDA. The forward keeps no ``[chunk, chunk]`` decay
-matrix and the backward is one descended pass; ``HALO_MAMBA_SCAN=0`` restores the eager per-group body."""
+"""A Triton Mamba-2 chunked scan for Nemotron-H: each group's ``C·Bᵀ``, the per-head state contractions, the
+intra-chunk diagonal and the off-diagonal output on tiled kernels, with an adjoint whose source- and target-side
+passes each own their outputs, on CUDA. ``HALO_MAMBA_SCAN=0`` restores the eager per-group body."""
 
 from __future__ import annotations
 
@@ -15,30 +15,30 @@ from triton.language.extra import libdevice
 
 from halo.env import env_flag
 
-# Three-pass TF32 (near-fp32 accuracy on tensor cores); the elementwise bodies stay fp32.
+# The dots' operand precision for fp32 inputs: three-pass TF32, near fp32 on tensor cores. bf16 inputs carry 8 mantissa
+# bits, which one TF32 pass holds; the accumulators and elementwise bodies stay fp32 either way.
 PRECISION = "tf32x3"
-# The backward's accumulations are order-independent, so their `atomic_add`s take relaxed ordering (the default
-# `acq_rel` emits a fence per atomic on the hot triangular reductions, ~1.7x the diagonal kernel for no gain).
 # Each kernel's tile shapes with its ``num_warps``/``num_stages``, tunable per SM major; any other takes the default.
-# The diagonal backward keeps small blocks for registers; the state passes stream ``[P, N]`` tiles.
+# The backward passes keep small blocks for registers; the state passes stream ``[P, N]`` tiles.
 DEFAULT_LAUNCH_CONFIG = {
     "chunkstate": {"BS": 32, "num_warps": 4, "num_stages": 1},
-    "intra": {"BM": 64, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "cb": {"BM": 64, "BS": 64, "num_warps": 4, "num_stages": 1},
+    "intra": {"BM": 64, "BS": 32, "num_warps": 4, "num_stages": 1},
     "state": {"BP": 32, "BN": 64, "num_warps": 4},
     "off": {"BM": 64, "BK": 32, "num_warps": 4, "num_stages": 1},
-    "bwd_off": {"BM": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "bwd_off": {"BM": 32, "num_warps": 4, "num_stages": 1},
     "statepass": {"BP": 32, "BN": 64, "num_warps": 4},
-    "bwd_state": {"BS": 16, "BK": 32, "num_warps": 4, "num_stages": 1},
-    "bwd_intra": {"BM": 32, "BS": 32, "BK": 64, "num_warps": 4, "num_stages": 1},
+    "bwd_dx": {"BS": 32, "BM": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
+    "bwd_dc": {"BM": 32, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 1},
 }
 LAUNCH_CONFIGS: dict[int, dict[str, dict[str, int]]] = {
     9: {
         "chunkstate": {"BS": 32, "num_warps": 2, "num_stages": 1},
-        "intra": {"BM": 64, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 2},
         "state": {"BP": 16, "BN": 64, "num_warps": 8},
         "off": {"BM": 128, "BK": 32, "num_warps": 8, "num_stages": 3},
         "statepass": {"BP": 16, "BN": 64, "num_warps": 8},
-        "bwd_state": {"BS": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
+        "bwd_dx": {"BS": 32, "BM": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
+        "bwd_dc": {"BM": 32, "BS": 32, "BK": 32, "num_warps": 4, "num_stages": 3},
     },
 }
 
@@ -46,6 +46,11 @@ LAUNCH_CONFIGS: dict[int, dict[str, dict[str, int]]] = {
 def mamba_scan_enabled() -> bool:
     """Whether the Triton scan replaces the eager body (``HALO_MAMBA_SCAN``, default on)."""
     return env_flag("HALO_MAMBA_SCAN", True)
+
+
+def _dot_precision(hidden: torch.Tensor) -> str:
+    """The kernels' dot precision for inputs of ``hidden``'s dtype."""
+    return "tf32" if hidden.dtype == torch.bfloat16 else PRECISION
 
 
 def launch_configs(device: torch.device) -> dict[str, dict[str, int]]:
@@ -62,11 +67,19 @@ def _state_launch(config: dict[str, int], P: int, N: int) -> dict[str, int]:
 
 
 @triton.jit
+def _load_x(Hp, DTp, bc, rows, h, cols, L: tl.constexpr, H: tl.constexpr, P: tl.constexpr):
+    """``X = hidden·dt`` at ``rows`` × ``cols`` of head ``h`` in chunk ``bc``, in fp32."""
+    hd = tl.load(Hp + bc * (L * H * P) + rows[:, None] * (H * P) + h * P + cols[None, :]).to(tl.float32)
+    return hd * tl.load(DTp + bc * (L * H) + rows * H + h)[:, None]
+
+
+@triton.jit
 def _chunkstate_kernel(
     Bp,
     ACp,
     TOTp,
-    Xp,
+    Hp,
+    DTp,
     STp,
     L: tl.constexpr,
     N: tl.constexpr,
@@ -88,56 +101,70 @@ def _chunkstate_kernel(
     for s0 in range(0, L, BS):
         si = s0 + tl.arange(0, BS)
         acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
-        Xb = tl.load(Xp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :])
-        Xd = Xb * libdevice.exp(tot - acu_s)[:, None]
-        Bb = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
+        Xd = _load_x(Hp, DTp, bc, si, h, op, L, H, P) * libdevice.exp(tot - acu_s)[:, None]
+        Bb = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
         st += tl.dot(tl.trans(Xd), Bb, input_precision=PREC)
     tl.store(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + on[None, :], st)
 
 
 @triton.jit
-def _intra_kernel(
+def _cb_kernel(
     Bp,
     Cp,
-    ACp,
-    Xp,
-    YDp,
     Gsp,
     L: tl.constexpr,
     N: tl.constexpr,
+    G: tl.constexpr,
+    BM: tl.constexpr,
+    BS: tl.constexpr,
+    PREC: tl.constexpr,
+):
+    """Each group's ``G = C·Bᵀ`` over the chunk, once for all the group's heads."""
+    bc = tl.program_id(0)
+    g = tl.program_id(1)
+    li = tl.program_id(2) * BM + tl.arange(0, BM)
+    on = tl.arange(0, N)
+    Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :])
+    for s0 in range(0, L, BS):
+        si = s0 + tl.arange(0, BS)
+        Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
+        tl.store(
+            Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :],
+            tl.dot(Cl, tl.trans(Bs), input_precision=PREC),
+        )
+
+
+@triton.jit
+def _intra_kernel(
+    ACp,
+    Hp,
+    DTp,
+    YDp,
+    Gsp,
+    L: tl.constexpr,
     H: tl.constexpr,
     G: tl.constexpr,
     HPG: tl.constexpr,
     P: tl.constexpr,
     BM: tl.constexpr,
     BS: tl.constexpr,
-    BK: tl.constexpr,
     PREC: tl.constexpr,
 ):
-    """The intra-chunk diagonal ``y_diag = (C·Bᵀ ⊙ L)·X``."""
+    """The intra-chunk diagonal ``y_diag = (G ⊙ L)·X`` from the group's ``G = C·Bᵀ``."""
     bc = tl.program_id(0)
     h = tl.program_id(1)
     g = h // HPG
     op = tl.arange(0, P)
-    tl.arange(0, N)
     for l0 in range(0, L, BM):
         li = l0 + tl.arange(0, BM)
         acu_l = tl.load(ACp + bc * (H * L) + h * L + li)
         acc = tl.zeros((BM, P), dtype=tl.float32)
         for s0 in range(0, l0 + BM, BS):
             si = s0 + tl.arange(0, BS)
-            Gsub = tl.zeros((BM, BS), dtype=tl.float32)
-            for k0 in range(0, N, BK):
-                ki = k0 + tl.arange(0, BK)
-                Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
-                Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :])
-                Gsub += tl.dot(Ck, tl.trans(Bk), input_precision=PREC)
-            tl.store(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :], Gsub)
+            Gsub = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :])
             acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
             Lmsub = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
-            Msub = Gsub * Lmsub
-            Xs = tl.load(Xp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :])
-            acc += tl.dot(Msub, Xs, input_precision=PREC)
+            acc += tl.dot(Gsub * Lmsub, _load_x(Hp, DTp, bc, si, h, op, L, H, P), input_precision=PREC)
         tl.store(YDp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :], acc)
 
 
@@ -174,14 +201,14 @@ def _off_kernel(
         yo = tl.zeros((BM, P), dtype=tl.float32)
         for k0 in range(0, N, BK):
             ki = k0 + tl.arange(0, BK)
-            Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :])
+            Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :]).to(tl.float32)
             Sk = tl.load(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
             yo += tl.dot(Ck, tl.trans(Sk), input_precision=PREC)
         tl.store(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :], yo)
         yo = yo * libdevice.exp(acu)[:, None]
         sd = li[:, None] * (H * P) + op[None, :]
         yd = tl.load(YDp + bc * (L * H * P) + h * P + sd)
-        hd = tl.load(Hp + bc * (L * H * P) + h * P + sd)
+        hd = tl.load(Hp + bc * (L * H * P) + h * P + sd).to(tl.float32)
         tl.store(OUTp + bc * (L * H * P) + h * P + sd, yo + yd + d * hd)
 
 
@@ -218,73 +245,13 @@ def _state_kernel(
 
 
 @triton.jit
-def _bwd_intra_kernel(
-    Bp,
-    Cp,
-    ACp,
-    Xp,
-    DYp,
-    DCp,
-    DBp,
-    DXp,
-    DACp,
-    Gsp,
-    L: tl.constexpr,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    G: tl.constexpr,
-    HPG: tl.constexpr,
-    P: tl.constexpr,
-    BM: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    PREC: tl.constexpr,
-):
-    """Adjoint of the diagonal: ``dX += Mᵀ·dy``, ``dG = dM⊙L ⟹ dC = dG·B, dB = dGᵀ·C``, and the dAC row/col sums."""
-    bc = tl.program_id(0)
-    h = tl.program_id(1)
-    g = h // HPG
-    op = tl.arange(0, P)
-    on = tl.arange(0, N)
-    for l0 in range(0, L, BM):
-        li = l0 + tl.arange(0, BM)
-        acu_l = tl.load(ACp + bc * (H * L) + h * L + li)
-        dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
-        dA_l = tl.zeros((BM,), dtype=tl.float32)
-        dC_l = tl.zeros((BM, N), dtype=tl.float32)
-        for s0 in range(0, l0 + BM, BS):
-            si = s0 + tl.arange(0, BS)
-            Gsub = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :])
-            acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
-            Lsub = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
-            Msub = Gsub * Lsub
-            Xs = tl.load(Xp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :])
-            dMsub = tl.dot(dy_l, tl.trans(Xs), input_precision=PREC)
-            dXs = tl.dot(tl.trans(Msub), dy_l, input_precision=PREC)
-            tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXs, sem="relaxed")
-            dGsub = dMsub * Lsub
-            Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
-            dC_l += tl.dot(dGsub, Bs, input_precision=PREC)
-            Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :])
-            dBblk = tl.dot(tl.trans(dGsub), Cl, input_precision=PREC)
-            tl.atomic_add(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBblk, sem="relaxed")
-            dMM = dMsub * Msub
-            dA_l += tl.sum(dMM, axis=1)
-            tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dMM, axis=0), sem="relaxed")
-        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC_l, sem="relaxed")
-        tl.atomic_add(DACp + bc * (H * L) + h * L + li, dA_l, sem="relaxed")
-
-
-@triton.jit
 def _bwd_off_kernel(
-    Qp,
     Cp,
     ACp,
-    STp,
+    Hp,
     DYp,
-    DCp,
-    DACp,
     DSTp,
+    DDp,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -292,46 +259,38 @@ def _bwd_off_kernel(
     HPG: tl.constexpr,
     P: tl.constexpr,
     BM: tl.constexpr,
-    BK: tl.constexpr,
     PREC: tl.constexpr,
 ):
-    """Adjoint of the off-diagonal: ``dC += exp(AC)·dy·startᵀ``, ``dstart = exp(AC)·dyᵀ·C``, ``dAC += dy⊙yo``; the
-    ``C·start`` resolves from the forward's saved ``Q``."""
+    """The off-diagonal's adjoint for the start state, ``dstart = (exp(AC)·dy)ᵀ·C``, and ``dD = Σ dy⊙hidden``."""
     bc = tl.program_id(0)
     h = tl.program_id(1)
     g = h // HPG
     op = tl.arange(0, P)
     on = tl.arange(0, N)
     dstart = tl.zeros((P, N), dtype=tl.float32)
+    dD = 0.0
     for l0 in range(0, L, BM):
         li = l0 + tl.arange(0, BM)
         e = libdevice.exp(tl.load(ACp + bc * (H * L) + h * L + li))
-        dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
-        Q = tl.load(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
-        yo = Q * e[:, None]
-        tl.atomic_add(DACp + bc * (H * L) + h * L + li, tl.sum(dy_l * yo, axis=1), sem="relaxed")
-        dCblk = tl.zeros((BM, N), dtype=tl.float32)
-        for k0 in range(0, P, BK):
-            ki = k0 + tl.arange(0, BK)
-            DYk = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + ki[None, :])
-            Sk = tl.load(STp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
-            dCblk += tl.dot(DYk * e[:, None], Sk, input_precision=PREC)
-        tl.atomic_add(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dCblk, sem="relaxed")
-        for k0 in range(0, BM, BK):
-            lk = l0 + k0 + tl.arange(0, BK)
-            ek = libdevice.exp(tl.load(ACp + bc * (H * L) + h * L + lk))
-            DYk = tl.load(DYp + bc * (L * H * P) + lk[:, None] * (H * P) + h * P + op[None, :])
-            Ck = tl.load(Cp + bc * (L * G * N) + g * N + lk[:, None] * (G * N) + on[None, :])
-            dstart += tl.dot(tl.trans(DYk * ek[:, None]), Ck, input_precision=PREC)
+        dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
+        hd = tl.load(Hp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
+        dD += tl.sum(tl.sum(dy_l * hd, axis=1), axis=0)
+        Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :]).to(tl.float32)
+        dstart += tl.dot(tl.trans(dy_l * e[:, None]), Cl, input_precision=PREC)
     tl.store(DSTp + bc * (H * P * N) + h * P * N + op[:, None] * N + on[None, :], dstart)
+    tl.atomic_add(DDp + h, dD, sem="relaxed")
 
 
 @triton.jit
-def _bwd_state_kernel(
+def _bwd_dx_kernel(
     Bp,
+    Cp,
     ACp,
     TOTp,
-    Xp,
+    Hp,
+    DTp,
+    DYp,
+    Gsp,
     DSTp,
     DXp,
     DBp,
@@ -344,41 +303,112 @@ def _bwd_state_kernel(
     HPG: tl.constexpr,
     P: tl.constexpr,
     BS: tl.constexpr,
+    BM: tl.constexpr,
     BK: tl.constexpr,
     PREC: tl.constexpr,
 ):
-    """Adjoint of the chunk state: ``dBd = Xᵀ·dst``, ``dX += Bd·dstᵀ``, ``dB += dBd·decay``, ``dAC −= …``,
-    ``dTOT = Σ dBd·Bd``."""
+    """The adjoint at source positions ``s`` of one group, over its heads: ``dX = Mᵀ·dy + (B·decay)·dstᵀ``,
+    ``dB = Σ_h dGᵀ·C + (X·dst)·decay`` and ``dAC``'s column terms, each stored once by its owner."""
     bc = tl.program_id(0)
-    h = tl.program_id(1)
-    g = h // HPG
+    g = tl.program_id(1)
+    s0 = tl.program_id(2) * BS
+    si = s0 + tl.arange(0, BS)
     op = tl.arange(0, P)
     on = tl.arange(0, N)
-    tot = tl.load(TOTp + bc * H + h)
-    dTOT = 0.0
-    for s0 in range(0, L, BS):
-        si = s0 + tl.arange(0, BS)
-        dec = libdevice.exp(tot - tl.load(ACp + bc * (H * L) + h * L + si))
-        Bb = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
+    dB = tl.zeros((BS, N), dtype=tl.float32)
+    for q in range(HPG):
+        h = g * HPG + q
+        acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
+        Xs = _load_x(Hp, DTp, bc, si, h, op, L, H, P)
+        dX = tl.zeros((BS, P), dtype=tl.float32)
+        dA = tl.zeros((BS,), dtype=tl.float32)
+        for l0 in range(s0 // BM * BM, L, BM):
+            li = l0 + tl.arange(0, BM)
+            acu_l = tl.load(ACp + bc * (H * L) + h * L + li)
+            Lm = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
+            M = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :]) * Lm
+            dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
+            dM = tl.dot(dy_l, tl.trans(Xs), input_precision=PREC)
+            dX += tl.dot(tl.trans(M), dy_l, input_precision=PREC)
+            Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :]).to(tl.float32)
+            dB += tl.dot(tl.trans(dM * Lm), Cl, input_precision=PREC)
+            dA -= tl.sum(dM * M, axis=0)
+        dec = libdevice.exp(tl.load(TOTp + bc * H + h) - acu_s)
         dBd = tl.zeros((BS, N), dtype=tl.float32)
         for k0 in range(0, P, BK):
             ki = k0 + tl.arange(0, BK)
-            Xk = tl.load(Xp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + ki[None, :])
             Dk = tl.load(DSTp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
-            dBd += tl.dot(Xk, Dk, input_precision=PREC)
-        dXb = tl.zeros((BS, P), dtype=tl.float32)
+            dBd += tl.dot(_load_x(Hp, DTp, bc, si, h, ki, L, H, P), Dk, input_precision=PREC)
         for k0 in range(0, N, BK):
             ki = k0 + tl.arange(0, BK)
-            Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :])
+            Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :]).to(tl.float32)
             Dk = tl.load(DSTp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
-            dXb += tl.dot(Bk * dec[:, None], tl.trans(Dk), input_precision=PREC)
-        tl.atomic_add(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dXb, sem="relaxed")
-        tl.atomic_add(
-            DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dBd * dec[:, None], sem="relaxed"
-        )
-        tl.atomic_add(DACp + bc * (H * L) + h * L + si, -tl.sum(dBd * Bb * dec[:, None], axis=1), sem="relaxed")
-        dTOT += tl.sum(tl.sum(dBd * Bb * dec[:, None], axis=1), axis=0)
-    tl.atomic_add(DTOTp + bc * H + h, dTOT, sem="relaxed")
+            dX += tl.dot(Bk * dec[:, None], tl.trans(Dk), input_precision=PREC)
+        Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
+        dBd = dBd * dec[:, None]
+        dB += dBd
+        t = tl.sum(dBd * Bs, axis=1)
+        tl.atomic_add(DTOTp + bc * H + h, tl.sum(t, axis=0), sem="relaxed")
+        tl.store(DACp + bc * (H * L) + h * L + si, dA - t)
+        tl.store(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dX)
+    tl.store(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dB)
+
+
+@triton.jit
+def _bwd_dc_kernel(
+    Bp,
+    ACp,
+    Hp,
+    DTp,
+    DYp,
+    Gsp,
+    Qp,
+    STARTp,
+    DCp,
+    DACp,
+    L: tl.constexpr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    HPG: tl.constexpr,
+    P: tl.constexpr,
+    BM: tl.constexpr,
+    BS: tl.constexpr,
+    BK: tl.constexpr,
+    PREC: tl.constexpr,
+):
+    """The adjoint at target positions ``l`` of one group, over its heads: ``dC = Σ_h dG·B + (exp(AC)·dy)·start``
+    and ``dAC``'s row terms (the diagonal's and ``dy⊙y_off``), each stored once by its owner."""
+    bc = tl.program_id(0)
+    g = tl.program_id(1)
+    l0 = tl.program_id(2) * BM
+    li = l0 + tl.arange(0, BM)
+    op = tl.arange(0, P)
+    on = tl.arange(0, N)
+    dC = tl.zeros((BM, N), dtype=tl.float32)
+    for q in range(HPG):
+        h = g * HPG + q
+        acu_l = tl.load(ACp + bc * (H * L) + h * L + li)
+        e = libdevice.exp(acu_l)
+        dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
+        Q = tl.load(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :])
+        dA = tl.sum(dy_l * Q, axis=1) * e
+        for s0 in range(0, l0 + BM, BS):
+            si = s0 + tl.arange(0, BS)
+            acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
+            Lm = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
+            M = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :]) * Lm
+            dM = tl.dot(dy_l, tl.trans(_load_x(Hp, DTp, bc, si, h, op, L, H, P)), input_precision=PREC)
+            Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
+            dC += tl.dot(dM * Lm, Bs, input_precision=PREC)
+            dA += tl.sum(dM * M, axis=1)
+        for k0 in range(0, P, BK):
+            ki = k0 + tl.arange(0, BK)
+            DYk = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + ki[None, :]).to(tl.float32)
+            Sk = tl.load(STARTp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
+            dC += tl.dot(DYk * e[:, None], Sk, input_precision=PREC)
+        tl.store(DACp + bc * (H * L) + h * L + li, dA)
+    tl.store(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC)
 
 
 @triton.jit
@@ -420,25 +450,30 @@ def _bwd_statepass_kernel(
 
 
 @triton.jit
-def _tail_kernel(dXp, Hdp, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, P: tl.constexpr, H: tl.constexpr):
-    """The backward tail's ``dX``-consuming part in one pass: ``d_dt`` and ``d_hidden`` share the read of ``dX``."""
-    row = tl.program_id(0)
-    h = row % H
+def _tail_kernel(
+    dXp, Hdp, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, ROWS, P: tl.constexpr, H: tl.constexpr, BR: tl.constexpr
+):
+    """The backward tail's ``dX``-consuming part over ``BR`` (token, head) rows: ``d_dt`` and ``d_hidden`` share the
+    read of ``dX``."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    ok = rows < ROWS
+    h = rows % H
     up = tl.arange(0, P)
-    base = row * P
-    dx = tl.load(dXp + base + up).to(tl.float32)
-    hd = tl.load(Hdp + base + up).to(tl.float32)
-    dtp = tl.load(DTPp + row).to(tl.float32)
-    a = tl.load(Ap + h).to(tl.float32)
-    adt = tl.load(ADP + row).to(tl.float32)
-    tl.store(DDTp + row, tl.sum(dx * hd, axis=0) + adt * a)
-    d = tl.load(Dp + h).to(tl.float32)
-    dy = tl.load(DYp + base + up).to(tl.float32)
-    tl.store(DHp + base + up, (dx * dtp + d * dy).to(DHp.dtype.element_ty))
+    at = rows[:, None] * P + up[None, :]
+    dx = tl.load(dXp + at, mask=ok[:, None]).to(tl.float32)
+    hd = tl.load(Hdp + at, mask=ok[:, None]).to(tl.float32)
+    dtp = tl.load(DTPp + rows, mask=ok).to(tl.float32)
+    a = tl.load(Ap + h, mask=ok).to(tl.float32)
+    adt = tl.load(ADP + rows, mask=ok).to(tl.float32)
+    tl.store(DDTp + rows, tl.sum(dx * hd, axis=1) + adt * a, mask=ok)
+    d = tl.load(Dp + h, mask=ok).to(tl.float32)
+    dy = tl.load(DYp + at, mask=ok[:, None]).to(tl.float32)
+    tl.store(DHp + at, (dx * dtp[:, None] + d[:, None] * dy).to(DHp.dtype.element_ty), mask=ok[:, None])
 
 
 def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
-    """The discretization and the chunk-layout tensors both directions share."""
+    """The discretization and the chunk-layout tensors both directions share; ``hidden``, ``B`` and ``C`` keep their
+    dtype, and the kernels form ``X = hidden·dt`` as they read it."""
     b, L, H, P = hidden.shape
     G = B.shape[2]
     N = B.shape[3]
@@ -446,16 +481,11 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     dtp = dt + dt_bias.to(dt.dtype)
     if dt_softplus:
         dtp = F.softplus(dtp)
-    dtp = torch.clamp(dtp, dt_limit[0], dt_limit[1]).float()
+    dtp = torch.clamp(dtp, dt_limit[0], dt_limit[1]).float().contiguous()
     adt = (A[None, None, :] * dtp).float()
     AC = adt.reshape(b, Cs, chunk_size, H).permute(0, 1, 3, 2).cumsum(-1).contiguous()
     TOT = AC[..., -1].contiguous()
-    hf = hidden.float()
-    X = (hf * dtp[..., None]).reshape(b, Cs, chunk_size, H, P).contiguous()
-    Hd = hf.reshape(b, Cs, chunk_size, H, P).contiguous()
-    Bm = B.reshape(b, Cs, chunk_size, G, N).float().contiguous()
-    Cm = C.reshape(b, Cs, chunk_size, G, N).float().contiguous()
-    return b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm
+    return b, H, P, G, N, Cs, dtp, AC, TOT, hidden.contiguous(), B.contiguous(), C.contiguous()
 
 
 def mamba_scan_forward(
@@ -473,19 +503,22 @@ def mamba_scan_forward(
     return_g=False,
 ):
     """The fused scan forward; returns the output, ``(output, G, Q, ST, start)`` for the adjoint, or ``(output, ST, start)``."""
-    b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
+    b, H, P, G, N, Cs, dtp, AC, TOT, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit
     )
     HPG = H // G
-    launch = launch_configs(X.device)
-    YD = torch.empty_like(X)
-    Gs = torch.empty((b, Cs, G, chunk_size, chunk_size), dtype=torch.float32, device=X.device)
-    ST = torch.empty((b, Cs, H, P, N), dtype=torch.float32, device=X.device)
+    dev = hidden.device
+    launch = launch_configs(dev)
+    prec = _dot_precision(hidden)
+    YD = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=dev)
+    Gs = torch.empty((b, Cs, G, chunk_size, chunk_size), dtype=torch.float32, device=dev)
+    ST = torch.empty((b, Cs, H, P, N), dtype=torch.float32, device=dev)
     _chunkstate_kernel[(b * Cs, H)](
         Bm,
         AC,
         TOT,
-        X,
+        Hd,
+        dtp,
         ST,
         L=chunk_size,
         N=N,
@@ -493,30 +526,30 @@ def mamba_scan_forward(
         G=G,
         HPG=HPG,
         P=P,
-        PREC=PRECISION,
+        PREC=prec,
         **launch["chunkstate"],
     )
+    cb = launch["cb"]
+    _cb_kernel[(b * Cs, G, chunk_size // cb["BM"])](Bm, Cm, Gs, L=chunk_size, N=N, G=G, PREC=prec, **cb)
     _intra_kernel[(b * Cs, H)](
-        Bm,
-        Cm,
         AC,
-        X,
+        Hd,
+        dtp,
         YD,
         Gs,
         L=chunk_size,
-        N=N,
         H=H,
         G=G,
         HPG=HPG,
         P=P,
-        PREC=PRECISION,
+        PREC=prec,
         **launch["intra"],
     )
     states = torch.empty_like(ST)
     state = _state_launch(launch["state"], P, N)
     _state_kernel[(b * H, (P // state["BP"]) * (N // state["BN"]))](ST, TOT, states, Cs=Cs, H=H, P=P, N=N, **state)
-    OUT = torch.empty_like(X)
-    Qs = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=X.device)
+    OUT = torch.empty_like(YD)
+    Qs = torch.empty_like(YD)
     _off_kernel[(b * Cs, H)](
         Cm,
         states,
@@ -532,7 +565,7 @@ def mamba_scan_forward(
         G=G,
         HPG=HPG,
         P=P,
-        PREC=PRECISION,
+        PREC=prec,
         **launch["off"],
     )
     out = OUT.reshape(b, -1, H, P)
@@ -546,97 +579,48 @@ def mamba_scan_forward(
 def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Qs, ST, start):
     """The fused scan adjoint; returns the gradients of the differentiable inputs. ``ST``/``start`` are the forward's
     chunk-end states and running state, so the adjoint never re-materializes them."""
-    b, H, P, G, N, Cs, dtp, AC, TOT, X, Hd, Bm, Cm = _prepare(
+    b, H, P, G, N, Cs, dtp, AC, TOT, Hd, Bm, Cm = _prepare(
         hidden, dt, A, B, C, chunk_size, D, dt_bias, True, (0.0, float("inf"))
     )
     HPG = H // G
     dev = hidden.device
     launch = launch_configs(dev)
-    DY = dout.float().reshape(b, Cs, chunk_size, H, P).contiguous()
+    prec = _dot_precision(hidden)
+    DY = dout.contiguous()
 
-    dX = torch.zeros_like(X)
-    dC = torch.zeros((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
-    dB = torch.zeros((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
-    dAC = torch.zeros((b, Cs, H, chunk_size), dtype=torch.float32, device=dev)
+    dX = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=dev)
+    dB = torch.empty((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
+    dC = torch.empty_like(dB)
+    dAC = torch.empty((2, b, Cs, H, chunk_size), dtype=torch.float32, device=dev)
+    d_D = torch.zeros(H, dtype=torch.float32, device=dev)
     dTOT = torch.zeros((b, Cs, H), dtype=torch.float32, device=dev)
     dstart = torch.empty_like(ST)
+    shape = {"L": chunk_size, "N": N, "H": H, "G": G, "HPG": HPG, "P": P, "PREC": prec}
 
-    _bwd_off_kernel[(b * Cs, H)](
-        Qs,
-        Cm,
-        AC,
-        start,
-        DY,
-        dC,
-        dAC,
-        dstart,
-        L=chunk_size,
-        N=N,
-        H=H,
-        G=G,
-        HPG=HPG,
-        P=P,
-        PREC=PRECISION,
-        **launch["bwd_off"],
-    )
+    _bwd_off_kernel[(b * Cs, H)](Cm, AC, Hd, DY, dstart, d_D, **shape, **launch["bwd_off"])
     dst = torch.zeros_like(ST)
     statepass = _state_launch(launch["statepass"], P, N)
     _bwd_statepass_kernel[(b * H, (P // statepass["BP"]) * (N // statepass["BN"]))](
         dstart, ST, start, TOT, dst, dTOT, Cs=Cs, H=H, P=P, N=N, **statepass
     )
-    _bwd_state_kernel[(b * Cs, H)](
-        Bm,
-        AC,
-        TOT,
-        X,
-        dst,
-        dX,
-        dB,
-        dAC,
-        dTOT,
-        L=chunk_size,
-        N=N,
-        H=H,
-        G=G,
-        HPG=HPG,
-        P=P,
-        PREC=PRECISION,
-        **launch["bwd_state"],
+    dx = launch["bwd_dx"]
+    _bwd_dx_kernel[(b * Cs, G, chunk_size // dx["BS"])](
+        Bm, Cm, AC, TOT, Hd, dtp, DY, Gs, dst, dX, dB, dAC[0], dTOT, **shape, **dx
     )
-    _bwd_intra_kernel[(b * Cs, H)](
-        Bm,
-        Cm,
-        AC,
-        X,
-        DY,
-        dC,
-        dB,
-        dX,
-        dAC,
-        Gs,
-        L=chunk_size,
-        N=N,
-        H=H,
-        G=G,
-        HPG=HPG,
-        P=P,
-        PREC=PRECISION,
-        **launch["bwd_intra"],
-    )
+    dc = launch["bwd_dc"]
+    _bwd_dc_kernel[(b * Cs, G, chunk_size // dc["BM"])](Bm, AC, Hd, dtp, DY, Gs, Qs, start, dC, dAC[1], **shape, **dc)
 
-    d_adt = dAC.flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
+    d_adt = dAC.sum(0).flip(-1).cumsum(-1).flip(-1) + dTOT.unsqueeze(-1)
     d_adt_lh = d_adt.permute(0, 1, 3, 2).contiguous()
     d_dt_lh = torch.empty(b, Cs, chunk_size, H, dtype=torch.float32, device=dev)
     # In the input's dtype: one round-to-nearest-even store is the cast autograd would apply to an fp32 gradient.
     d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=hidden.dtype, device=dev)
-    _tail_kernel[(b * Cs * chunk_size * H,)](
-        dX, Hd, dtp.reshape(b, Cs, chunk_size, H).contiguous(), A, DY, D, d_adt_lh, d_dt_lh, d_hidden, P=P, H=H
-    )
+    rows = b * Cs * chunk_size * H
+    _tail_kernel[(triton.cdiv(rows, 16),)](dX, Hd, dtp, A, DY, D, d_adt_lh, d_dt_lh, d_hidden, rows, P=P, H=H, BR=16)
     d_dt = d_dt_lh.reshape(b, -1, H)
     d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
     d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())
     d_hidden = d_hidden.reshape(b, -1, H, P)
-    d_D = (DY * Hd).sum(dim=(0, 1, 2, 4))
     return (
         d_hidden,
         d_dtpre.reshape(b, -1, H),
