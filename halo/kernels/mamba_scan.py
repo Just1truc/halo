@@ -197,7 +197,7 @@ def _state_kernel(
     BP: tl.constexpr,
     BN: tl.constexpr,
 ):
-    """The inter-chunk recurrence ``start[c] = exp(TOT_c)·start[c-1] + ST[c-1]``, one descended pass."""
+    """The inter-chunk recurrence ``start[c] = exp(TOT_{c-1})·start[c-1] + ST[c-1]``, one descended pass."""
     bh = tl.program_id(0)
     blk = tl.program_id(1)
     b = bh // H
@@ -211,7 +211,7 @@ def _state_kernel(
     start = tl.zeros((BP, BN), dtype=tl.float32)
     tl.store(OUTp + (b * Cs) * stride + h * P * N + op[:, None] * N + on[None, :], start)
     for c in tl.range(1, Cs):
-        tot = tl.load(TOTp + (b * Cs + c) * H + h)
+        tot = tl.load(TOTp + (b * Cs + c - 1) * H + h)
         prev = tl.load(STp + (b * Cs + c - 1) * stride + h * P * N + op[:, None] * N + on[None, :])
         start = libdevice.exp(tot) * start + prev
         tl.store(OUTp + (b * Cs + c) * stride + h * P * N + op[:, None] * N + on[None, :], start)
@@ -396,8 +396,8 @@ def _bwd_statepass_kernel(
     BP: tl.constexpr,
     BN: tl.constexpr,
 ):
-    """Adjoint of the inter-chunk recurrence: ``dst[c-1] = dstart[c]``, ``dTOT[c] += Σ dstart[c]·(start[c]−ST[c-1])``,
-    ``dstart[c-1] += exp(TOT_c)·dstart[c]``, one descended pass."""
+    """Adjoint of the inter-chunk recurrence: ``dst[c-1] = dstart[c]``,
+    ``dTOT[c-1] += Σ dstart[c]·(start[c]−ST[c-1])``, ``dstart[c-1] += exp(TOT_{c-1})·dstart[c]``, one descended pass."""
     bh = tl.program_id(0)
     blk = tl.program_id(1)
     b = bh // H
@@ -415,8 +415,8 @@ def _bwd_statepass_kernel(
         tl.store(DSP + (b * Cs + c - 1) * stride + h * P * N + op[:, None] * N + on[None, :], ds)
         sc = tl.load(STARTP + o)
         sp = tl.load(STP + (b * Cs + c - 1) * stride + h * P * N + op[:, None] * N + on[None, :])
-        tl.atomic_add(DTOTP + (b * Cs + c) * H + h, tl.sum(tl.sum(ds * (sc - sp), axis=1), axis=0), sem="relaxed")
-        carry = libdevice.exp(tl.load(TOTP + (b * Cs + c) * H + h)) * ds
+        tl.atomic_add(DTOTP + (b * Cs + c - 1) * H + h, tl.sum(tl.sum(ds * (sc - sp), axis=1), axis=0), sem="relaxed")
+        carry = libdevice.exp(tl.load(TOTP + (b * Cs + c - 1) * H + h)) * ds
 
 
 @triton.jit

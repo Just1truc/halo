@@ -13,13 +13,15 @@ from tests.common.rank_log import log
 # Bound before any Halo patch replaces the module attribute.
 STOCK_SCAN = nemotron_modeling.mamba2_chunk_scan
 CHUNK = 128
-# Three-pass TF32 inside the kernel against upstream's fp32 einsums.
-FP32_SCAN = 1e-2
-# (heads, head width, groups, state, tokens): Lightning, where heads equal the width, and Super VL, where they do not.
-SHAPES = ((64, 64, 8, 128, 1024), (128, 64, 8, 128, 1024))
+# Three-pass TF32 inside the kernel against upstream's fp32 einsums: both sit about 1e-6 from an fp64 run.
+FP32_SCAN = 1e-4
+# (heads, head width, groups, state, tokens, dt shift): Lightning, where heads equal the width, and Super VL, where they
+# do not. A dt shifted down decays slowly, so each chunk's start state carries most of the output: a wrong inter-chunk
+# decay hides under a fast one.
+SHAPES = ((64, 64, 8, 128, 1024, 0.0), (128, 64, 8, 128, 1024, 0.0), (64, 64, 8, 128, 1024, -4.0))
 
 
-def _check_matches_upstream(heads: int, width: int, groups: int, state: int, tokens: int) -> None:
+def _check_matches_upstream(heads: int, width: int, groups: int, state: int, tokens: int, dt_shift: float) -> None:
     g = torch.Generator(device="cuda").manual_seed(heads)
 
     def draw(*shape):
@@ -27,7 +29,7 @@ def _check_matches_upstream(heads: int, width: int, groups: int, state: int, tok
 
     inputs = {
         "hidden_states": draw(1, tokens, heads, width),
-        "dt": draw(1, tokens, heads),
+        "dt": draw(1, tokens, heads) + dt_shift,
         "A": -draw(heads).abs(),
         "B": draw(1, tokens, groups, state),
         "C": draw(1, tokens, groups, state),
@@ -60,7 +62,11 @@ def run(ctx):
     torch.set_float32_matmul_precision("highest")
     checks = {}
     for shape in SHAPES:
-        record_check(checks, f"matches_upstream_h{shape[0]}_p{shape[1]}", lambda s=shape: _check_matches_upstream(*s))
+        record_check(
+            checks,
+            f"matches_upstream_h{shape[0]}_p{shape[1]}_dt{shape[5]:+g}",
+            lambda s=shape: _check_matches_upstream(*s),
+        )
     log(f"  {sum(checks.values())}/{len(checks)} checks pass")
     return {"checks": checks}
 
