@@ -111,6 +111,11 @@ projection the fused loss replaces (DeepSeek-V4, Laguna and Qwen3.8-Flash-Next, 
 A head that casts its logits to fp32 (Nemotron-H, declared `fp32_logits`) keeps the cast on a forward with no labels, so
 a log-softmax over them runs in the dtype it does unfused.
 
+The fused loss's backward scales its gradients with no host sync: Liger's own skips the scaling when the incoming
+gradient equals 1.0, a test that reads a device scalar and drains the stream at the start of every backward. Importing
+the module swaps in the same kernel run unconditionally (`patch_fused_linear_cross_entropy_backward`), bit-identical to
+Liger's at every factor; `tests/gpu/kernels/test_liger_flce_backward_sync_free.py` fails once Liger drops the test.
+
 There the term would silently leave the objective, so use `moe_balancing: bias_update`, or
 `bias_update_transient` on Qwen3.8-Flash-Next, which has no bias slot. A head that only
 forwards the flag (Zaya, Mistral 4, LFM-2, Cohere 2) passes it through to the backbone, whose router logits

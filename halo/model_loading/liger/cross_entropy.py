@@ -6,9 +6,12 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 
+import liger_kernel.ops.fused_linear_cross_entropy as liger_flce
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+from liger_kernel.ops.utils import element_mul_kernel
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -90,6 +93,29 @@ _LOSS_UTILS_NN = _AttributeOverride(
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+
+
+def _scale_flce_grads(grad_output, grad_input, grad_weight, grad_bias):
+    """Liger's ``fused_linear_cross_entropy_backward`` without its ``torch.equal(grad_output, 1.0)`` shortcut: that test
+    reads a device scalar on the host and so drains the stream at the start of every backward. The same Triton kernel
+    scales unconditionally; a factor of exactly 1.0 leaves every gradient bit-identical."""
+    block = min(liger_flce.MAX_FUSED_SIZE, triton.next_power_of_2(grad_input.shape[1]))
+    rows = [(grad_input, grad_input.stride(-2), grad_input.shape[1])]
+    if grad_weight is not None:
+        rows.append((grad_weight, grad_weight.stride(-2), grad_weight.shape[1]))
+    if grad_bias is not None:
+        rows.append((grad_bias, grad_bias.stride(-1), 1))
+    for grad, stride, width in rows:
+        element_mul_kernel[(grad.shape[0],)](grad, stride, grad_output, width, BLOCK_SIZE=block, num_warps=32)
+    return grad_input, grad_weight, grad_bias
+
+
+def patch_fused_linear_cross_entropy_backward() -> None:
+    """Replace Liger's fused linear cross-entropy gradient scaling with :func:`_scale_flce_grads`. Idempotent."""
+    liger_flce.fused_linear_cross_entropy_backward = _scale_flce_grads
+
+
+patch_fused_linear_cross_entropy_backward()
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
