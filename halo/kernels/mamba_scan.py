@@ -67,9 +67,9 @@ def _state_launch(config: dict[str, int], P: int, N: int) -> dict[str, int]:
 
 
 @triton.jit
-def _load_x(Hp, DTp, bc, rows, h, cols, L: tl.constexpr, H: tl.constexpr, P: tl.constexpr):
+def _load_x(Hp, SX, DTp, bc, rows, h, cols, L: tl.constexpr, H: tl.constexpr, P: tl.constexpr):
     """``X = hidden·dt`` at ``rows`` × ``cols`` of head ``h`` in chunk ``bc``, in fp32."""
-    hd = tl.load(Hp + bc * (L * H * P) + rows[:, None] * (H * P) + h * P + cols[None, :]).to(tl.float32)
+    hd = tl.load(Hp + (bc * L + rows[:, None]) * SX + h * P + cols[None, :]).to(tl.float32)
     return hd * tl.load(DTp + bc * (L * H) + rows * H + h)[:, None]
 
 
@@ -81,6 +81,8 @@ def _chunkstate_kernel(
     Hp,
     DTp,
     STp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -101,8 +103,8 @@ def _chunkstate_kernel(
     for s0 in range(0, L, BS):
         si = s0 + tl.arange(0, BS)
         acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
-        Xd = _load_x(Hp, DTp, bc, si, h, op, L, H, P) * libdevice.exp(tot - acu_s)[:, None]
-        Bb = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
+        Xd = _load_x(Hp, SX, DTp, bc, si, h, op, L, H, P) * libdevice.exp(tot - acu_s)[:, None]
+        Bb = tl.load(Bp + (bc * L + si[:, None]) * SBC + g * N + on[None, :]).to(tl.float32)
         st += tl.dot(tl.trans(Xd), Bb, input_precision=PREC)
     tl.store(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + on[None, :], st)
 
@@ -112,6 +114,8 @@ def _cb_kernel(
     Bp,
     Cp,
     Gsp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     G: tl.constexpr,
@@ -124,10 +128,10 @@ def _cb_kernel(
     g = tl.program_id(1)
     li = tl.program_id(2) * BM + tl.arange(0, BM)
     on = tl.arange(0, N)
-    Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :])
+    Cl = tl.load(Cp + (bc * L + li[:, None]) * SBC + g * N + on[None, :])
     for s0 in range(0, L, BS):
         si = s0 + tl.arange(0, BS)
-        Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :])
+        Bs = tl.load(Bp + (bc * L + si[:, None]) * SBC + g * N + on[None, :])
         tl.store(
             Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :],
             tl.dot(Cl, tl.trans(Bs), input_precision=PREC),
@@ -141,6 +145,8 @@ def _intra_kernel(
     DTp,
     YDp,
     Gsp,
+    SX,
+    SBC,
     L: tl.constexpr,
     H: tl.constexpr,
     G: tl.constexpr,
@@ -164,7 +170,7 @@ def _intra_kernel(
             Gsub = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :])
             acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
             Lmsub = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
-            acc += tl.dot(Gsub * Lmsub, _load_x(Hp, DTp, bc, si, h, op, L, H, P), input_precision=PREC)
+            acc += tl.dot(Gsub * Lmsub, _load_x(Hp, SX, DTp, bc, si, h, op, L, H, P), input_precision=PREC)
         tl.store(YDp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :], acc)
 
 
@@ -178,6 +184,8 @@ def _off_kernel(
     Dp,
     OUTp,
     Qp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -201,14 +209,14 @@ def _off_kernel(
         yo = tl.zeros((BM, P), dtype=tl.float32)
         for k0 in range(0, N, BK):
             ki = k0 + tl.arange(0, BK)
-            Ck = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + ki[None, :]).to(tl.float32)
+            Ck = tl.load(Cp + (bc * L + li[:, None]) * SBC + g * N + ki[None, :]).to(tl.float32)
             Sk = tl.load(STp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
             yo += tl.dot(Ck, tl.trans(Sk), input_precision=PREC)
         tl.store(Qp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :], yo)
         yo = yo * libdevice.exp(acu)[:, None]
         sd = li[:, None] * (H * P) + op[None, :]
         yd = tl.load(YDp + bc * (L * H * P) + h * P + sd)
-        hd = tl.load(Hp + bc * (L * H * P) + h * P + sd).to(tl.float32)
+        hd = tl.load(Hp + (bc * L + li[:, None]) * SX + h * P + op[None, :]).to(tl.float32)
         tl.store(OUTp + bc * (L * H * P) + h * P + sd, yo + yd + d * hd)
 
 
@@ -252,6 +260,8 @@ def _bwd_off_kernel(
     DYp,
     DSTp,
     DDp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -273,9 +283,9 @@ def _bwd_off_kernel(
         li = l0 + tl.arange(0, BM)
         e = libdevice.exp(tl.load(ACp + bc * (H * L) + h * L + li))
         dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
-        hd = tl.load(Hp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
+        hd = tl.load(Hp + (bc * L + li[:, None]) * SX + h * P + op[None, :]).to(tl.float32)
         dD += tl.sum(tl.sum(dy_l * hd, axis=1), axis=0)
-        Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :]).to(tl.float32)
+        Cl = tl.load(Cp + (bc * L + li[:, None]) * SBC + g * N + on[None, :]).to(tl.float32)
         dstart += tl.dot(tl.trans(dy_l * e[:, None]), Cl, input_precision=PREC)
     tl.store(DSTp + bc * (H * P * N) + h * P * N + op[:, None] * N + on[None, :], dstart)
     tl.atomic_add(DDp + h, dD, sem="relaxed")
@@ -296,6 +306,8 @@ def _bwd_dx_kernel(
     DBp,
     DACp,
     DTOTp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -319,7 +331,7 @@ def _bwd_dx_kernel(
     for q in range(HPG):
         h = g * HPG + q
         acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
-        Xs = _load_x(Hp, DTp, bc, si, h, op, L, H, P)
+        Xs = _load_x(Hp, SX, DTp, bc, si, h, op, L, H, P)
         dX = tl.zeros((BS, P), dtype=tl.float32)
         dA = tl.zeros((BS,), dtype=tl.float32)
         for l0 in range(s0 // BM * BM, L, BM):
@@ -330,7 +342,7 @@ def _bwd_dx_kernel(
             dy_l = tl.load(DYp + bc * (L * H * P) + li[:, None] * (H * P) + h * P + op[None, :]).to(tl.float32)
             dM = tl.dot(dy_l, tl.trans(Xs), input_precision=PREC)
             dX += tl.dot(tl.trans(M), dy_l, input_precision=PREC)
-            Cl = tl.load(Cp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :]).to(tl.float32)
+            Cl = tl.load(Cp + (bc * L + li[:, None]) * SBC + g * N + on[None, :]).to(tl.float32)
             dB += tl.dot(tl.trans(dM * Lm), Cl, input_precision=PREC)
             dA -= tl.sum(dM * M, axis=0)
         dec = libdevice.exp(tl.load(TOTp + bc * H + h) - acu_s)
@@ -338,20 +350,20 @@ def _bwd_dx_kernel(
         for k0 in range(0, P, BK):
             ki = k0 + tl.arange(0, BK)
             Dk = tl.load(DSTp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
-            dBd += tl.dot(_load_x(Hp, DTp, bc, si, h, ki, L, H, P), Dk, input_precision=PREC)
+            dBd += tl.dot(_load_x(Hp, SX, DTp, bc, si, h, ki, L, H, P), Dk, input_precision=PREC)
         for k0 in range(0, N, BK):
             ki = k0 + tl.arange(0, BK)
-            Bk = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + ki[None, :]).to(tl.float32)
+            Bk = tl.load(Bp + (bc * L + si[:, None]) * SBC + g * N + ki[None, :]).to(tl.float32)
             Dk = tl.load(DSTp + bc * (H * P * N) + h * P * N + op[:, None] * N + ki[None, :])
             dX += tl.dot(Bk * dec[:, None], tl.trans(Dk), input_precision=PREC)
-        Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
+        Bs = tl.load(Bp + (bc * L + si[:, None]) * SBC + g * N + on[None, :]).to(tl.float32)
         dBd = dBd * dec[:, None]
         dB += dBd
         t = tl.sum(dBd * Bs, axis=1)
         tl.atomic_add(DTOTp + bc * H + h, tl.sum(t, axis=0), sem="relaxed")
         tl.store(DACp + bc * (H * L) + h * L + si, dA - t)
         tl.store(DXp + bc * (L * H * P) + si[:, None] * (H * P) + h * P + op[None, :], dX)
-    tl.store(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dB)
+    tl.store(DBp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :], dB.to(DBp.dtype.element_ty))
 
 
 @triton.jit
@@ -366,6 +378,8 @@ def _bwd_dc_kernel(
     STARTp,
     DCp,
     DACp,
+    SX,
+    SBC,
     L: tl.constexpr,
     N: tl.constexpr,
     H: tl.constexpr,
@@ -398,8 +412,8 @@ def _bwd_dc_kernel(
             acu_s = tl.load(ACp + bc * (H * L) + h * L + si)
             Lm = tl.where(si[None, :] <= li[:, None], libdevice.exp(acu_l[:, None] - acu_s[None, :]), 0.0)
             M = tl.load(Gsp + bc * (G * L * L) + g * (L * L) + li[:, None] * L + si[None, :]) * Lm
-            dM = tl.dot(dy_l, tl.trans(_load_x(Hp, DTp, bc, si, h, op, L, H, P)), input_precision=PREC)
-            Bs = tl.load(Bp + bc * (L * G * N) + g * N + si[:, None] * (G * N) + on[None, :]).to(tl.float32)
+            dM = tl.dot(dy_l, tl.trans(_load_x(Hp, SX, DTp, bc, si, h, op, L, H, P)), input_precision=PREC)
+            Bs = tl.load(Bp + (bc * L + si[:, None]) * SBC + g * N + on[None, :]).to(tl.float32)
             dC += tl.dot(dM * Lm, Bs, input_precision=PREC)
             dA += tl.sum(dM * M, axis=1)
         for k0 in range(0, P, BK):
@@ -408,7 +422,7 @@ def _bwd_dc_kernel(
             Sk = tl.load(STARTp + bc * (H * P * N) + h * P * N + ki[:, None] * N + on[None, :])
             dC += tl.dot(DYk * e[:, None], Sk, input_precision=PREC)
         tl.store(DACp + bc * (H * L) + h * L + li, dA)
-    tl.store(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC)
+    tl.store(DCp + bc * (L * G * N) + g * N + li[:, None] * (G * N) + on[None, :], dC.to(DCp.dtype.element_ty))
 
 
 @triton.jit
@@ -451,7 +465,7 @@ def _bwd_statepass_kernel(
 
 @triton.jit
 def _tail_kernel(
-    dXp, Hdp, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, ROWS, P: tl.constexpr, H: tl.constexpr, BR: tl.constexpr
+    dXp, Hdp, SX, DTPp, Ap, DYp, Dp, ADP, DDTp, DHp, ROWS, P: tl.constexpr, H: tl.constexpr, BR: tl.constexpr
 ):
     """The backward tail's ``dX``-consuming part over ``BR`` (token, head) rows: ``d_dt`` and ``d_hidden`` share the
     read of ``dX``."""
@@ -461,7 +475,7 @@ def _tail_kernel(
     up = tl.arange(0, P)
     at = rows[:, None] * P + up[None, :]
     dx = tl.load(dXp + at, mask=ok[:, None]).to(tl.float32)
-    hd = tl.load(Hdp + at, mask=ok[:, None]).to(tl.float32)
+    hd = tl.load(Hdp + (rows // H)[:, None] * SX + h[:, None] * P + up[None, :], mask=ok[:, None]).to(tl.float32)
     dtp = tl.load(DTPp + rows, mask=ok).to(tl.float32)
     a = tl.load(Ap + h, mask=ok).to(tl.float32)
     adt = tl.load(ADP + rows, mask=ok).to(tl.float32)
@@ -469,6 +483,15 @@ def _tail_kernel(
     d = tl.load(Dp + h, mask=ok).to(tl.float32)
     dy = tl.load(DYp + at, mask=ok[:, None]).to(tl.float32)
     tl.store(DHp + at, (dx * dtp[:, None] + d[:, None] * dy).to(DHp.dtype.element_ty), mask=ok[:, None])
+
+
+def _token_strided(x: torch.Tensor) -> torch.Tensor:
+    """``x`` ``[b, L, heads, width]`` as the kernels address it, each token's row dense at a stride of its own; a view
+    of the conv output (``hidden``, ``B``, ``C``) passes through uncopied."""
+    b, L, heads, width = x.shape
+    if x.stride(3) == 1 and x.stride(2) == width and (b == 1 or x.stride(0) == L * x.stride(1)):
+        return x
+    return x.contiguous()
 
 
 def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit):
@@ -485,7 +508,10 @@ def _prepare(hidden, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus, dt_limit)
     adt = (A[None, None, :] * dtp).float()
     AC = adt.reshape(b, Cs, chunk_size, H).permute(0, 1, 3, 2).cumsum(-1).contiguous()
     TOT = AC[..., -1].contiguous()
-    return b, H, P, G, N, Cs, dtp, AC, TOT, hidden.contiguous(), B.contiguous(), C.contiguous()
+    Bm, Cm = _token_strided(B), _token_strided(C)
+    if Bm.stride(1) != Cm.stride(1):  # the kernels take one token stride for both
+        Bm, Cm = B.contiguous(), C.contiguous()
+    return b, H, P, G, N, Cs, dtp, AC, TOT, _token_strided(hidden), Bm, Cm
 
 
 def mamba_scan_forward(
@@ -520,6 +546,8 @@ def mamba_scan_forward(
         Hd,
         dtp,
         ST,
+        SX=Hd.stride(1),
+        SBC=Bm.stride(1),
         L=chunk_size,
         N=N,
         H=H,
@@ -530,13 +558,17 @@ def mamba_scan_forward(
         **launch["chunkstate"],
     )
     cb = launch["cb"]
-    _cb_kernel[(b * Cs, G, chunk_size // cb["BM"])](Bm, Cm, Gs, L=chunk_size, N=N, G=G, PREC=prec, **cb)
+    _cb_kernel[(b * Cs, G, chunk_size // cb["BM"])](
+        Bm, Cm, Gs, SX=Hd.stride(1), SBC=Bm.stride(1), L=chunk_size, N=N, G=G, PREC=prec, **cb
+    )
     _intra_kernel[(b * Cs, H)](
         AC,
         Hd,
         dtp,
         YD,
         Gs,
+        SX=Hd.stride(1),
+        SBC=Bm.stride(1),
         L=chunk_size,
         H=H,
         G=G,
@@ -559,6 +591,8 @@ def mamba_scan_forward(
         D,
         OUT,
         Qs,
+        SX=Hd.stride(1),
+        SBC=Bm.stride(1),
         L=chunk_size,
         N=N,
         H=H,
@@ -589,16 +623,18 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     DY = dout.contiguous()
 
     dX = torch.empty((b, Cs, chunk_size, H, P), dtype=torch.float32, device=dev)
-    dB = torch.empty((b, Cs, chunk_size, G, N), dtype=torch.float32, device=dev)
-    dC = torch.empty_like(dB)
+    dB = torch.empty((b, Cs, chunk_size, G, N), dtype=B.dtype, device=dev)
+    dC = torch.empty_like(dB, dtype=C.dtype)
     dAC = torch.empty((2, b, Cs, H, chunk_size), dtype=torch.float32, device=dev)
     d_D = torch.zeros(H, dtype=torch.float32, device=dev)
     dTOT = torch.zeros((b, Cs, H), dtype=torch.float32, device=dev)
     dstart = torch.empty_like(ST)
-    shape = {"L": chunk_size, "N": N, "H": H, "G": G, "HPG": HPG, "P": P, "PREC": prec}
+    shape = {"SX": Hd.stride(1), "SBC": Bm.stride(1), "L": chunk_size, "N": N, "H": H, "G": G, "HPG": HPG, "P": P}
+    shape["PREC"] = prec
 
     _bwd_off_kernel[(b * Cs, H)](Cm, AC, Hd, DY, dstart, d_D, **shape, **launch["bwd_off"])
-    dst = torch.zeros_like(ST)
+    dst = torch.empty_like(ST)
+    dst[:, -1].zero_()  # the last chunk's end state feeds no later chunk
     statepass = _state_launch(launch["statepass"], P, N)
     _bwd_statepass_kernel[(b * H, (P // statepass["BP"]) * (N // statepass["BN"]))](
         dstart, ST, start, TOT, dst, dTOT, Cs=Cs, H=H, P=P, N=N, **statepass
@@ -616,7 +652,9 @@ def mamba_scan_backward(hidden, dt, A, B, C, chunk_size, D, dt_bias, dout, Gs, Q
     # In the input's dtype: one round-to-nearest-even store is the cast autograd would apply to an fp32 gradient.
     d_hidden = torch.empty(b, Cs, chunk_size, H, P, dtype=hidden.dtype, device=dev)
     rows = b * Cs * chunk_size * H
-    _tail_kernel[(triton.cdiv(rows, 16),)](dX, Hd, dtp, A, DY, D, d_adt_lh, d_dt_lh, d_hidden, rows, P=P, H=H, BR=16)
+    _tail_kernel[(triton.cdiv(rows, 16),)](
+        dX, Hd, Hd.stride(1), dtp, A, DY, D, d_adt_lh, d_dt_lh, d_hidden, rows, P=P, H=H, BR=16
+    )
     d_dt = d_dt_lh.reshape(b, -1, H)
     d_A = (d_adt_lh * dtp.reshape(b, Cs, chunk_size, H)).sum(dim=(0, 1, 2))
     d_dtpre = d_dt * torch.sigmoid((dt + dt_bias.to(dt.dtype)).float())

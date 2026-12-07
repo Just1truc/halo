@@ -87,11 +87,37 @@ def _check_bf16_within_upstream(heads: int, width: int, groups: int, state: int,
         )
 
 
+def _check_conv_views_match_copies() -> None:
+    """``hidden``, ``B`` and ``C`` as the mixer passes them, views of one conv output, give what their copies give."""
+    heads, width, groups, state, tokens = SHAPES[0][:5]
+    inputs = _draw_inputs(heads, width, groups, state, tokens, 0.0)
+    packed = torch.cat([inputs[name].flatten(2) for name in ("hidden_states", "B", "C")], dim=-1).bfloat16()
+    grad_output = torch.randn(1, tokens, heads, width, device="cuda", generator=torch.Generator("cuda").manual_seed(1))
+    results = []
+    for copied in (False, True):
+        base = packed.clone().requires_grad_(True)
+        hidden, B, C = base.split([heads * width, groups * state, groups * state], dim=-1)
+        views = (
+            hidden.view(1, tokens, heads, width),
+            B.view(1, tokens, groups, state),
+            C.view(1, tokens, groups, state),
+        )
+        hidden, B, C = (view.contiguous() if copied else view for view in views)
+        output = mamba_chunk_scan(
+            hidden, inputs["dt"].bfloat16(), inputs["A"], B, C, CHUNK, inputs["D"], inputs["dt_bias"]
+        )
+        output.backward(grad_output.to(output.dtype))
+        results.append((output.detach(), base.grad))
+    if not (torch.equal(results[0][0], results[1][0]) and torch.equal(results[0][1], results[1][1])):
+        raise AssertionError("the scan reads the conv output's views differently from their contiguous copies")
+
+
 @gpu_test_main(exact_world_size=1, prefix="mamba_scan")
 def run(ctx):
     # The reference must be true fp32: the image defaults matmuls to TF32, which model loading pins back.
     torch.set_float32_matmul_precision("highest")
     checks = {}
+    record_check(checks, "conv_views_match_copies", _check_conv_views_match_copies)
     for shape in SHAPES:
         record_check(
             checks,
