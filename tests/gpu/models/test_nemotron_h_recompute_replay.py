@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Nemotron-H's projections, router and relu2 replay their first-pass outputs in a checkpoint recompute: each skips its
+"""Nemotron-H's projections and relu2 replay their first-pass outputs in a checkpoint recompute: each skips its
 recompute, the gradients match a run that recomputes them, and an output edited in place after it was cached refuses
 to replay. The weight gradient comes out in the weight's layout, which autograd accumulates without a copy."""
 
@@ -70,8 +70,7 @@ def _check_projections_take_it() -> None:
 def _check_replay_matches_recompute() -> None:
     replayed, recomputed = _model(), _model()
     moe_layers = sum(type(module).__name__ == "EPNemotronHMoELayer" for module in replayed.modules())
-    # Each MoE layer's router logits replay through the linear too.
-    expected = sum(isinstance(module, ReplayedLinear) for module in replayed.modules()) + moe_layers
+    expected = sum(isinstance(module, ReplayedLinear) for module in replayed.modules())
     linears, relus = _step(replayed, replay=True)
     if linears != expected:
         raise AssertionError(f"the recompute replayed {linears} of {expected} linears")

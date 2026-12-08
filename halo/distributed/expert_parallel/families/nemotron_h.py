@@ -6,10 +6,10 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.models.moe.family_specs import NEMOTRON_H
-from halo.models.recompute_replay import replay_linear
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -57,10 +57,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return self._expert_activation(gate_up)
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them; a checkpoint recompute
-        replays the original pass's logits."""
+        """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
         with torch.amp.autocast("cuda", enabled=False):
-            return replay_linear(self.gate, flat.float(), self.gate.weight.float())
+            return F.linear(flat.float(), self.gate.weight.float())
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

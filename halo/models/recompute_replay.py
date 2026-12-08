@@ -69,17 +69,6 @@ class _ReplayedLinearFunction(Function):
         return grad_x, grad_weight, grad_bias, None
 
 
-def replay_linear(
-    owner: object, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
-) -> torch.Tensor:
-    """``F.linear(x, weight, bias)`` outside autocast, replayed from the original pass inside a recompute scope."""
-    return _replay(
-        owner,
-        lambda: F.linear(x, weight, bias),
-        lambda output: _ReplayedLinearFunction.apply(x, weight, bias, output),
-    )
-
-
 class ReplayedLinear(nn.Linear):
     """``nn.Linear`` whose checkpoint recompute replays its original pass's output."""
 
@@ -87,7 +76,11 @@ class ReplayedLinear(nn.Linear):
         # Autocast casts the operands F.linear sees, which the replay's backward would not.
         if torch.is_autocast_enabled():
             return F.linear(x, self.weight, self.bias)
-        return replay_linear(self, x, self.weight, self.bias)
+        return _replay(
+            self,
+            lambda: F.linear(x, self.weight, self.bias),
+            lambda output: _ReplayedLinearFunction.apply(x, self.weight, self.bias, output),
+        )
 
 
 class ReplayedReluSquared(ReluSquared):
