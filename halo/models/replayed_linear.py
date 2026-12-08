@@ -33,7 +33,8 @@ class _ReplayedLinearFunction(Function):
         x, weight = ctx.saved_tensors
         rows = grad_output.reshape(-1, grad_output.shape[-1])
         grad_x = rows.mm(weight).view(x.shape) if ctx.needs_input_grad[0] else None
-        grad_weight = x.reshape(-1, x.shape[-1]).t().mm(rows).t() if ctx.needs_input_grad[1] else None
+        # In the weight's own row-major layout, so autograd accumulates it without a copy.
+        grad_weight = rows.t().mm(x.reshape(-1, x.shape[-1])) if ctx.needs_input_grad[1] else None
         grad_bias = rows.sum(0) if ctx.has_bias and ctx.needs_input_grad[2] else None
         return grad_x, grad_weight, grad_bias, None
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Nemotron-H's projections replay their first-pass outputs in a checkpoint recompute: every replayed projection skips
 its recompute GEMM, the gradients match a run that recomputes them, and an output edited in place after it was cached
-refuses to replay."""
+refuses to replay. The weight gradient comes out in the weight's layout, which autograd accumulates without a copy."""
 
 import os
 
@@ -91,12 +91,23 @@ def _check_in_place_edit_refuses() -> None:
     raise AssertionError("a cached output edited in place replayed")
 
 
+def _check_weight_grad_needs_no_copy() -> None:
+    x = torch.randn(4, 16, 64, device="cuda", requires_grad=True)
+    weight = torch.randn(32, 64, device="cuda", requires_grad=True)
+    output = torch.nn.functional.linear(x, weight).detach()
+    replayed = replayed_linear._ReplayedLinearFunction.apply(x, weight, None, output)
+    (grad_weight,) = torch.autograd.grad(replayed, weight, torch.randn_like(output))
+    if grad_weight.stride() != weight.stride():
+        raise AssertionError(f"weight gradient strides {grad_weight.stride()}, the weight's {weight.stride()}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_linear_replay")
 def run(ctx):
     checks = {}
     record_check(checks, "projections_take_the_replayed_linear", _check_projections_take_it)
     record_check(checks, "replay_matches_recompute", _check_replay_matches_recompute)
     record_check(checks, "in_place_edit_refuses", _check_in_place_edit_refuses)
+    record_check(checks, "weight_grad_needs_no_copy", _check_weight_grad_needs_no_copy)
     log(f"  {sum(checks.values())}/{len(checks)} checks pass")
     return {"checks": checks}
 
