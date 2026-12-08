@@ -51,6 +51,14 @@ def mamba_scan_enabled() -> bool:
     return env_flag("HALO_MAMBA_SCAN", True)
 
 
+def mamba_scan_tiles(head_dim: int, state_size: int, chunk_size: int) -> bool:
+    """Whether the launch tables tile these dimensions: powers of two, ``head_dim`` and ``state_size`` at least 32 (a
+    tensor-core dot needs 16 per side, and the backward splits them by 32), ``chunk_size`` at least 128 (the widest
+    row block)."""
+    dims = (head_dim, state_size, chunk_size)
+    return all(d & (d - 1) == 0 for d in dims) and min(head_dim, state_size) >= 32 and chunk_size >= 128
+
+
 def _dot_precision(hidden: torch.Tensor) -> str:
     """The kernels' dot precision for inputs of ``hidden``'s dtype."""
     return "tf32" if hidden.dtype == torch.bfloat16 else PRECISION

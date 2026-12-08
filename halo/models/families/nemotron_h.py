@@ -16,13 +16,13 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.activations import ReLUSquaredActivation
 
-from halo.env import env_flag
 from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
 from halo.kernels.grouped_mm import replay_budget_ok
-from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved
+from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved, mamba_scan_tiles
 from halo.kernels.relu_squared import ReluSquared, relu_squared_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.replayed_linear import apply_replayed_linear, recompute_replay_enabled
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -38,10 +38,6 @@ _MAX_PADDED_AREA = 1.25
 # One owner for every mixer's scan slot: the scope hands slots out in call order, and a checkpoint frame holds each
 # mixer's scan once, in the same order in both passes.
 _SCAN_REPLAY_OWNER = object()
-
-
-def _scan_replay_enabled() -> bool:
-    return env_flag("HALO_RECOMPUTE_REPLAY", True)
 
 
 def _scan_replay_fits(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
@@ -63,7 +59,7 @@ def _fused_scan(hidden_states, dt, A, B, C, chunk_size, D, dt_bias, dt_softplus,
     arguments = (hidden_states, dt, A, B, C, chunk_size, D, dt_bias)
     options = {"dt_softplus": dt_softplus, "dt_limit": dt_limit}
     scope = active_recompute_scope()
-    if scope is None or not scope.grad_enabled or not _scan_replay_enabled():
+    if scope is None or not scope.grad_enabled or not recompute_replay_enabled():
         return mamba_chunk_scan(*arguments, **options)
     slot = scope.slot(_SCAN_REPLAY_OWNER, "scan")
     if scope.is_recompute:
@@ -238,6 +234,7 @@ def _document_chunk_scan(
         if (
             mamba_scan_enabled()
             and hidden_states.is_cuda
+            and mamba_scan_tiles(hidden_states.shape[-1], B.shape[-1], chunk_size)
             and initial_states is None
             and not return_final_states
             and hidden_states.shape[1] % chunk_size == 0
@@ -310,6 +307,23 @@ def _patch_relu_squared(module_cls: type[nn.Module]) -> None:
             self.act_fn = ReluSquared()
 
     __init__._halo_relu_squared = True
+    module_cls.__init__ = __init__
+
+
+def _patch_replayed_linears(module_cls: type[nn.Module], names: tuple[str, ...]) -> None:
+    """Give ``module_cls``'s projections ``names`` the replayed linear, so a checkpoint recompute reuses their first-pass
+    outputs. Idempotent by a marker on ``__init__``."""
+    original_init = module_cls.__init__
+    if getattr(original_init, "_halo_replayed_linears", False):
+        return
+
+    @functools.wraps(original_init)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        for name in names:
+            apply_replayed_linear(getattr(self, name))
+
+    __init__._halo_replayed_linears = True
     module_cls.__init__ = __init__
 
 
@@ -416,6 +430,9 @@ def apply_nemotron_h_patches() -> None:
     _patch_gated_rmsnorm()
     _patch_relu_squared(nemotron_modeling.NemotronHExperts)
     _patch_relu_squared(nemotron_modeling.NemotronHMLP)
+    _patch_replayed_linears(mixer_cls, ("in_proj", "out_proj"))
+    _patch_replayed_linears(nemotron_modeling.NemotronHMLP, ("up_proj", "down_proj"))
+    _patch_replayed_linears(nemotron_modeling.NemotronHAttention, ("q_proj", "k_proj", "v_proj", "o_proj"))
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
