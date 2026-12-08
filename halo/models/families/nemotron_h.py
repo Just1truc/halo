@@ -19,10 +19,10 @@ from transformers.activations import ReLUSquaredActivation
 from halo.kernels.gated_rmsnorm import gated_rmsnorm, gated_rmsnorm_available
 from halo.kernels.grouped_mm import replay_budget_ok
 from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_scan_saved, mamba_scan_tiles
-from halo.kernels.relu_squared import ReluSquared, relu_squared_enabled
+from halo.kernels.relu_squared import relu_squared_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
-from halo.models.replayed_linear import apply_replayed_linear, recompute_replay_enabled
+from halo.models.recompute_replay import ReplayedReluSquared, apply_replayed_linear, recompute_replay_enabled
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -304,7 +304,7 @@ def _patch_relu_squared(module_cls: type[nn.Module]) -> None:
     def __init__(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         if relu_squared_enabled() and isinstance(self.act_fn, ReLUSquaredActivation):
-            self.act_fn = ReluSquared()
+            self.act_fn = ReplayedReluSquared()
 
     __init__._halo_relu_squared = True
     module_cls.__init__ = __init__

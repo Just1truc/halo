@@ -39,6 +39,15 @@ def _relu_squared_bwd(X, G, DX, n, BLOCK: tl.constexpr):
     tl.store(DX + offsets, (g * (2.0 * r)).to(DX.dtype.element_ty), mask=mask)
 
 
+def _relu_squared_grad(x: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+    grad = grad.contiguous()
+    dx = torch.empty_like(x)
+    n = x.numel()
+    if n:
+        _relu_squared_bwd[(triton.cdiv(n, _BLOCK),)](x, grad, dx, n, BLOCK=_BLOCK, num_warps=_NUM_WARPS)
+    return dx
+
+
 class _ReluSquared(Function):
     @staticmethod
     def forward(ctx, x):
@@ -53,18 +62,35 @@ class _ReluSquared(Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        grad = grad.contiguous()
-        dx = torch.empty_like(x)
-        n = x.numel()
-        if n:
-            _relu_squared_bwd[(triton.cdiv(n, _BLOCK),)](x, grad, dx, n, BLOCK=_BLOCK, num_warps=_NUM_WARPS)
-        return dx
+        return _relu_squared_grad(x, grad)
+
+
+class _ReluSquaredOfOutput(Function):
+    @staticmethod
+    def forward(ctx, x, y):
+        ctx.save_for_backward(x.contiguous())
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return _relu_squared_grad(x, grad), None
+
+
+def relu_squared_supports(x: torch.Tensor) -> bool:
+    """Whether the fused kernel runs ``x``: a floating CUDA tensor in a dtype it loads."""
+    return x.is_cuda and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+
+
+def relu_squared_of_output(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """``y``, already ``relu(x) ** 2`` from the fused forward, with the fused backward to ``x``."""
+    return _ReluSquaredOfOutput.apply(x, y)
 
 
 class ReluSquared(torch.nn.Module):
     """``relu(x) ** 2`` on the fused kernel for a floating CUDA tensor, else transformers' eager body."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        if relu_squared_supports(x):
             return _ReluSquared.apply(x)
         return torch.square(torch.relu(x))
