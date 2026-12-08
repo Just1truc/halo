@@ -285,7 +285,8 @@ def lazy_load_findings(device) -> list[str]:
     findings = [] if profiled_lazy_loads(lambda: rows.index_select(0, index)) else ["control: no lazy load reported"]
     for top_k, local_experts in LAZY_LOAD_SHAPES:
         warm_route_sort_kernels(top_k, local_experts, device)
-        warm_permute_kernels(_WARMUP_TOKENS, LAZY_LOAD_HIDDEN, top_k, device, torch.bfloat16)
+        wire_width = padded_wire_hidden(LAZY_LOAD_HIDDEN)
+        warm_permute_kernels(_WARMUP_TOKENS, LAZY_LOAD_HIDDEN, wire_width, top_k, device, torch.bfloat16)
         biases = [
             torch.zeros((local_experts, LAZY_LOAD_HIDDEN), device=device, dtype=dtype)
             for dtype in (torch.bfloat16, torch.float32)
@@ -293,17 +294,19 @@ def lazy_load_findings(device) -> list[str]:
         receives = []
         for n_rows, _, inputs in swept_receives(top_k, local_experts):
             weights = inputs.weights.to(device).requires_grad_(True)
-            padded = torch.zeros((n_rows, padded_wire_hidden(LAZY_LOAD_HIDDEN)), device=device, dtype=torch.bfloat16)
+            padded = torch.zeros((n_rows, wire_width), device=device, dtype=torch.bfloat16)
             tokens = padded[:, :LAZY_LOAD_HIDDEN]
             receives.append((inputs.experts.to(device), weights, inputs.counts, inputs.upstream.to(device), tokens))
 
-        def sort_and_gather_every_receive(receives=receives, local_experts=local_experts, biases=biases):
+        def sort_and_gather_every_receive(
+            receives=receives, local_experts=local_experts, biases=biases, wire_width=wire_width
+        ):
             for experts, weights, counts, upstream, tokens in receives:
                 token_idx, sorted_weights, expert_ids, _, inv_map = sort_routing_by_expert(
                     experts, weights, local_experts, counts
                 )
                 torch.autograd.grad(sorted_weights, weights, upstream)
-                MoEGatherPermute.apply(tokens, token_idx, inv_map)
+                MoEGatherPermute.apply(tokens, token_idx, inv_map, wire_width)
                 for bias in biases:
                     MoEExpertBiasGather.apply(bias, expert_ids)
 

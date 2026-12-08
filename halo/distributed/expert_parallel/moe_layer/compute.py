@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
@@ -39,6 +40,7 @@ class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
     ep_config: EPConfig
+    dispatcher: DeepEPDispatcher
     ep_size: int
     experts_per_rank: int
     expert_start: int
@@ -178,7 +180,7 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    warm_permute_kernels(_WARMUP_TOKENS, hidden, self.dispatcher.wire_width, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -250,16 +252,22 @@ class EPExpertComputeMixin:
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
-        so the FFN casts its weights to ``output_dtype``."""
+        so the FFN casts its weights to ``output_dtype``. Both gather-reduces, the output and the tokens' gradient, write
+        rows at the dispatcher's wire width, which the transport then sends uncopied."""
+        row_width = self.dispatcher.wire_width
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts, row_width=row_width)
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            row_width,
         )
 
     def _grouped_expert_ffn(
@@ -288,17 +296,19 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
+        row_width: int | None = None,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
-        counts size the sort, so it reads nothing back from the device."""
+        counts size the sort, so it reads nothing back from the device. ``row_width`` is the tokens' gradient's row
+        width (:class:`MoEGatherPermute`)."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, row_width)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(

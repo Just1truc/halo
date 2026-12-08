@@ -36,6 +36,8 @@ NEGATIVE_CONTROL_CASES = (("gpt_oss", "ep2"), ("qwen3_moe", "ep1"), ("qwen3_5_mo
 
 
 class _RecordingDispatcher:
+    wire_width = HIDDEN
+
     def __init__(self, events: list):
         self.events = events
 
@@ -272,8 +274,9 @@ def _gather_kernels(top_k: int, local_slots: int, padded: bool) -> set[tuple]:
 
 
 def _gathers_left_cold(top_k: int, padded: bool = True) -> set[tuple]:
+    width = padded_wire_hidden(HIDDEN) if padded else HIDDEN
     with KernelLaunches() as warm:
-        moe_permute.warm_permute_kernels(_WARMUP_TOKENS, HIDDEN, top_k, torch.device("cpu"), torch.bfloat16)
+        moe_permute.warm_permute_kernels(_WARMUP_TOKENS, HIDDEN, width, top_k, torch.device("cpu"), torch.bfloat16)
     slots = range(1, 2 * INDEX_SELECT_SMALL_INDEX_ROWS + 2)
     return set().union(*(_gather_kernels(top_k, local_slots, padded) for local_slots in slots)) - warm.kernels
 

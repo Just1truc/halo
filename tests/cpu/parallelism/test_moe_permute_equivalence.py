@@ -1,6 +1,8 @@
 """The atomic-free MoE permute (halo/kernels/moe_permute.py) against the index_select / weighted index_add
 reference, in float64, forward and backward. CPU pins the eager forms."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -152,8 +154,9 @@ def test_full_width_token_all_experts():
 
 
 class _GroupedPathLayer(StubEPLayerBase):
-    def __init__(self, ep_size: int, experts_per_rank: int):
+    def __init__(self, ep_size: int, experts_per_rank: int, wire_width: int):
         super().__init__()
+        self.dispatcher = SimpleNamespace(wire_width=wire_width)
         self.ep_size = ep_size
         self.experts_per_rank = experts_per_rank
         self._use_grouped_mm = True
@@ -174,7 +177,8 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         monkeypatch.setattr(
             cls, "apply", lambda *args, _apply=apply, _name=cls.__name__: calls.append(_name) or _apply(*args)
         )
-    layer = _GroupedPathLayer(ep_size, experts_per_rank=3)
+    # A wire wider than the rows, as DeepEP pads them: the output and the tokens' gradient sit in its leading columns.
+    layer = _GroupedPathLayer(ep_size, experts_per_rank=3, wire_width=8)
     scale = layer.expert_scale
     g = torch.Generator().manual_seed(top_k * 10 + ep_size)
     recv_n, hidden = 11, 5
@@ -194,6 +198,7 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+    assert out.stride() == (8, 1), f"the output is not rows of the wire width: stride {out.stride()}"
 
 
 if __name__ == "__main__":

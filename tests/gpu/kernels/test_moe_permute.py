@@ -111,6 +111,22 @@ def test_gather_reduce_takes_a_strided_weight():
     assert max_abs_rel_err(gather_reduce_rows(src, inv_map, weight), expected) < 1e-5
 
 
+def test_wire_width_rows_equal_the_narrow_rows_with_zero_padding():
+    """Rows written ``row_width`` wide hold the narrow result in their leading columns and zeros past it, so the
+    transport can send the whole buffer."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    n_tokens, top_k, hidden, row_width = 129, 6, 2688, 2816
+    token_idx, inv_map = _routing(n_tokens, top_k, n_tokens * top_k // 2, generator)
+    src = torch.randn(token_idx.numel(), hidden, generator=generator, device="cuda").bfloat16()
+    weight = torch.rand(token_idx.numel(), generator=generator, device="cuda").bfloat16()
+    narrow = gather_reduce_rows(src, inv_map, weight)
+    wide = gather_reduce_rows(src, inv_map, weight, row_width)
+    assert wide.shape == narrow.shape and wide.stride() == (row_width, 1)
+    assert torch.equal(wide, narrow), "the wide rows' leading columns differ from the narrow rows"
+    padding = wide.as_strided((n_tokens, row_width - hidden), (row_width, 1), wide.storage_offset() + hidden)
+    assert torch.count_nonzero(padding) == 0, "the padding columns are not zero"
+
+
 def test_empty_dispatch():
     inv_map = torch.zeros(0, 8, dtype=torch.long, device="cuda")
     out = MoEWeightedUnpermute.apply(
@@ -190,6 +206,11 @@ def run(ctx) -> dict:
         )
     record_check(checks, "gather_reduce_sums_only_real_rows", test_gather_reduce_sums_only_real_rows)
     record_check(checks, "gather_reduce_takes_a_strided_weight", test_gather_reduce_takes_a_strided_weight)
+    record_check(
+        checks,
+        "wire_width_rows_equal_the_narrow_rows_with_zero_padding",
+        test_wire_width_rows_equal_the_narrow_rows_with_zero_padding,
+    )
     record_check(checks, "empty_dispatch", test_empty_dispatch)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(

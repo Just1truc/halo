@@ -226,11 +226,13 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 
 
 class DeepEPBackend(ABC):
-    """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
+    """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops, each taking its activation in
+    any layout and sending it as :meth:`_wire` lays it out."""
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
+        self.wire_width = dispatcher.hidden_dim
 
     @property
     def buffer(self):
@@ -262,6 +264,10 @@ class DeepEPBackend(ABC):
         if arena is not None:
             arena.release(free_buffer=free_buffer)
 
+    def _wire(self, t: torch.Tensor) -> torch.Tensor:
+        """``t`` as the buffer reads it: contiguous rows of ``wire_width``."""
+        return t.contiguous()
+
 
 class _ElasticBackend(DeepEPBackend):
     """DeepEP V2 ``ElasticBuffer``, the default: grow-only sizing, hidden zero-padded to a multiple of
@@ -273,8 +279,8 @@ class _ElasticBackend(DeepEPBackend):
         super().__init__(dispatcher)
         self._num_topk = 0
         self._resolved_num_sms = 0
-        self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
-        self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        self.wire_width = padded_wire_hidden(dispatcher.hidden_dim)
+        self._needs_pad = self.wire_width != dispatcher.hidden_dim
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -294,7 +300,7 @@ class _ElasticBackend(DeepEPBackend):
             self._arena = None
         if self._arena is None:
             self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+                d.dispatch_group, self.wire_width, num_topk, DEEPEP_NUM_QPS, deterministic
             )
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
@@ -348,7 +354,7 @@ class _ElasticBackend(DeepEPBackend):
         mode = "inter-node (Gin)" if d.spans_domains else "intra-node (NVLink)"
         ep_tp = d.ep_config.expert_tp_size
         tp_info = f", expert_tp={ep_tp}" if ep_tp > 1 else ""
-        pad_info = f", hidden_padded={self._padded_hidden}" if self._needs_pad else ""
+        pad_info = f", hidden_padded={self.wire_width}" if self._needs_pad else ""
         scope = "shared by every MoE layer" if self._arena.is_shared() else "private to this layer"
         det_info = ", deterministic dispatch" if deterministic else ""
         logger.info(
@@ -359,7 +365,7 @@ class _ElasticBackend(DeepEPBackend):
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+            self._wire(x),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
@@ -375,29 +381,36 @@ class _ElasticBackend(DeepEPBackend):
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._wire(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._wire(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
         grad_x, _, _, _, _ = self.buffer.dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
+            self._wire(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
 
-    def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+    def _wire(self, t: torch.Tensor) -> torch.Tensor:
+        """``t`` zero-padded to ``wire_width`` in one pass (``F.pad`` makes two). A row view into a buffer already
+        ``wire_width`` wide, as :func:`gather_reduce_rows` writes, is sent as that buffer: its padding columns reach
+        only the padding columns of the result, which :meth:`_slice` drops."""
         if not self._needs_pad:
-            return t
+            return t.contiguous()
+        width = self.wire_width
+        if t.dim() == 2 and t.stride() == (width, 1):
+            end = (t.storage_offset() + t.shape[0] * width) * t.element_size()
+            if end <= t.untyped_storage().nbytes():
+                return t.as_strided((t.shape[0], width), (width, 1))
         hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
+        out = t.new_empty((*t.shape[:-1], width))
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
         return out
@@ -474,7 +487,7 @@ class _LegacyBackend(DeepEPBackend):
             topk_idx, self._d.num_experts
         )
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
-            x,
+            self._wire(x),
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_tokens_per_rank=n_per_rank,
@@ -485,15 +498,17 @@ class _LegacyBackend(DeepEPBackend):
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        grad_x, grad_w, _ = self.buffer.combine(
+            self._wire(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights
+        )
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(self._wire(x), handle=handle, topk_weights=topk_weights)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
-        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
+        grad_x, _, _, _, _, _ = self.buffer.dispatch(self._wire(grad_combined_x), handle=handle)
         return grad_x
 
 

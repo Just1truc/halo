@@ -9,6 +9,7 @@ import torch
 
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.capacity import DEEPEP_HIDDEN_ALIGN
+from halo.kernels.moe_permute import gather_reduce_rows
 
 # The first pads (GptOss), the rest already conform.
 GPTOSS_HIDDEN = 2880
@@ -35,9 +36,9 @@ def _backend(hidden_dim: int) -> _ElasticBackend:
 )
 def test_the_wire_width_rounds_up_to_a_whole_number_of_blocks(hidden, expected):
     backend = _backend(hidden)
-    assert backend._padded_hidden == expected
-    assert backend._padded_hidden % DEEPEP_HIDDEN_ALIGN == 0
-    assert backend._padded_hidden >= hidden, "the wire must never be NARROWER than the real hidden"
+    assert backend.wire_width == expected
+    assert backend.wire_width % DEEPEP_HIDDEN_ALIGN == 0
+    assert backend.wire_width >= hidden, "the wire must never be NARROWER than the real hidden"
 
 
 @pytest.mark.parametrize("hidden", [GPTOSS_HIDDEN, 255])
@@ -54,7 +55,7 @@ def test_pad_then_slice_returns_the_original_tensor_exactly():
     backend = _backend(GPTOSS_HIDDEN)
     tokens = torch.randn(37, GPTOSS_HIDDEN, dtype=torch.bfloat16)
 
-    wire = backend._pad(tokens)
+    wire = backend._wire(tokens)
     assert wire.shape == (37, 3072), f"wire width wrong: {tuple(wire.shape)}"
 
     back = backend._slice(wire)
@@ -74,7 +75,7 @@ def test_slicing_a_wire_tensor_drops_only_the_padding():
 def test_the_slice_is_a_row_strided_view_not_a_copy():
     """The receive side hands back a view of the padded wire buffer, with no copy per transport call."""
     backend = _backend(GPTOSS_HIDDEN)
-    padded = backend._pad(torch.randn(5, GPTOSS_HIDDEN))
+    padded = backend._wire(torch.randn(5, GPTOSS_HIDDEN))
     sliced = backend._slice(padded)
     assert sliced.stride() == (padded.shape[-1], 1)
     assert sliced.data_ptr() == padded.data_ptr()
@@ -84,16 +85,38 @@ def test_the_pad_columns_are_zero_whatever_the_allocator_returned():
     """A recycled block's stale values must not reach the wire."""
     backend = _backend(GPTOSS_HIDDEN)
     tokens = torch.randn(7, GPTOSS_HIDDEN)
-    padded = backend._pad(tokens)
+    padded = backend._wire(tokens)
     assert torch.equal(padded[:, :GPTOSS_HIDDEN], tokens)
     assert torch.count_nonzero(padded[:, GPTOSS_HIDDEN:]) == 0
+
+
+def test_a_view_of_wire_width_rows_is_sent_uncopied():
+    """The rows :func:`gather_reduce_rows` writes at the wire width go out as their own buffer, padding and all."""
+    backend = _backend(GPTOSS_HIDDEN)
+    rows = gather_reduce_rows(torch.randn(9, GPTOSS_HIDDEN), torch.arange(6).view(6, 1), row_width=3072)
+    wire = backend._wire(rows)
+    assert wire.shape == (6, 3072)
+    assert wire.data_ptr() == rows.data_ptr(), "the wire copied rows it could send in place"
+    assert torch.equal(backend._slice(wire), rows)
+    assert torch.count_nonzero(wire[:, GPTOSS_HIDDEN:]) == 0
+
+
+def test_a_view_without_room_for_the_padding_is_copied():
+    """A row-strided view whose last row ends at its storage's end has no padding to send, so it is copied."""
+    backend = _backend(GPTOSS_HIDDEN)
+    storage = torch.randn(3 * 3072 - (3072 - GPTOSS_HIDDEN))
+    rows = storage.as_strided((3, GPTOSS_HIDDEN), (3072, 1))
+    wire = backend._wire(rows)
+    assert wire.data_ptr() != rows.data_ptr()
+    assert torch.equal(backend._slice(wire), rows)
+    assert torch.count_nonzero(wire[:, GPTOSS_HIDDEN:]) == 0
 
 
 def test_a_conforming_hidden_is_passed_through_untouched():
     """Identity, so conforming models pay nothing."""
     backend = _backend(4096)
     tokens = torch.randn(11, 4096)
-    assert backend._pad(tokens) is tokens
+    assert backend._wire(tokens) is tokens
     assert backend._slice(tokens) is tokens
 
 
@@ -102,7 +125,7 @@ def test_the_round_trip_holds_for_the_shapes_a_dispatch_produces(shape):
     """A single token, a rank that received none, and the topk-expanded 3-D layout."""
     backend = _backend(GPTOSS_HIDDEN)
     tokens = torch.randn(*shape, dtype=torch.bfloat16)
-    back = backend._slice(backend._pad(tokens))
+    back = backend._slice(backend._wire(tokens))
     assert back.shape == tokens.shape
     assert torch.equal(back, tokens)
 

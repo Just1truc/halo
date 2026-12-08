@@ -173,11 +173,11 @@ def test_every_family_computes_bit_identically_from_the_counts(family, expert_tp
     counted_sort = EPMoELayerBase._sort_tokens_for_grouped_mm
     sorts: list[str] = []
 
-    def spy(self, tokens, experts, weights, *, recv_counts):
+    def spy(self, tokens, experts, weights, *, recv_counts, row_width=None):
         sorts.append("counted")
-        return counted_sort(self, tokens, experts, weights, recv_counts=recv_counts)
+        return counted_sort(self, tokens, experts, weights, recv_counts=recv_counts, row_width=row_width)
 
-    def reference(self, tokens, experts, weights, *, recv_counts):
+    def reference(self, tokens, experts, weights, *, recv_counts, row_width=None):
         sorts.append("nonzero")
         return nonzero_grouped_sort(self, tokens, experts, weights)
 

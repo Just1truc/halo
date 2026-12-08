@@ -4,8 +4,10 @@ here: documents equal themselves alone, each GC mode equals no GC, the grouped b
 stays under its per-token memory bar."""
 
 import functools
+import os
 import statistics
 import time
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -126,7 +128,8 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
 
 
 def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
-    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
+    """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients. The Triton scan is
+    off, as its three-pass TF32 dots hold their own bound (``test_mamba_scan``), not this op-for-op one."""
     block = _block(device)
     captured: dict[str, torch.Tensor] = {}
     scan = nemotron_modeling.mamba2_chunk_scan
@@ -144,12 +147,13 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
     results = []
-    for function in (stock_scan, nemotron_h._document_chunk_scan):
-        # At fp32, where a leaf's stored gradient keeps what the body computed.
-        inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
-        output = function(**inputs, A=A, **kwargs)
-        output.float().pow(2).sum().backward()
-        results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
+    with patch.dict(os.environ, {"HALO_MAMBA_SCAN": "0"}):
+        for function in (stock_scan, nemotron_h._document_chunk_scan):
+            # At fp32, where a leaf's stored gradient keeps what the body computed.
+            inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
+            output = function(**inputs, A=A, **kwargs)
+            output.float().pow(2).sum().backward()
+            results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     (upstream, upstream_grads), (ours, grads) = results
     assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
     for key, upstream_grad in upstream_grads.items():

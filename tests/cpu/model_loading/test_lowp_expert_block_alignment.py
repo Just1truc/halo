@@ -38,8 +38,8 @@ LORA_EP_SIZE, LORA = WORLD, ExpertLoraSpec(r=16, alpha=32)
 
 
 class _NoDispatcher:
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, ep_config, num_experts: int, hidden_dim: int):
+        self.wire_width = hidden_dim
 
 
 def _gpt_oss(hidden: int, intermediate: int) -> tuple[type, nn.Module]:

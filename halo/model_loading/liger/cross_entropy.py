@@ -26,6 +26,9 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Rows a fused-loss chunk holds at least. Liger's default splits any row count into about ``vocab / hidden`` chunks,
+# each re-reading and re-writing the whole weight gradient, which leaves that GEMM memory-bound below ~1k rows.
+HEAD_CHUNK_ROWS = 1024
 
 
 @functools.lru_cache(maxsize=1)
@@ -153,6 +156,14 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def resolve_head_chunk_mem_const(rows: int, weight: torch.Tensor) -> int:
+    """Liger's ``chunk_mem_const`` for ``rows`` hidden rows under a ``[vocab, hidden]`` head: chunks of at least
+    :data:`HEAD_CHUNK_ROWS` rows, or one chunk; never smaller chunks than Liger's default."""
+    vocab, hidden = weight.shape
+    chunks = triton.cdiv(rows, HEAD_CHUNK_ROWS)
+    return max(liger_flce._CHUNK_MEM_CONST, triton.cdiv(vocab, hidden * chunks))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -177,6 +188,9 @@ def _fused_causal_lm_loss(
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
+        chunk_mem_const=resolve_head_chunk_mem_const(
+            fused_hidden_states.numel() // model.lm_head.weight.shape[-1], model.lm_head.weight
+        ),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -290,6 +304,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=resolve_head_chunk_mem_const(fused_hidden.numel() // weight.shape[-1], weight),
     )
     return result.loss, result.predicted_tokens
 

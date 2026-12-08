@@ -304,6 +304,13 @@ other pairs are A/B runs of its [short-context setups](throughput-benchmarks.md#
 With it `outputs.logits` is `None`, which disables entropy logging, and it serves SFT only, since other trainers
 need logits for log-probs.
 
+Liger cuts the rows into about `vocab / hidden` chunks at any length (32 of them on Nemotron 3.5 Lightning), and each
+chunk's weight-gradient GEMM re-reads and re-writes the whole weight gradient, which leaves it memory-bound below about
+a thousand rows. Both fused-loss paths in `halo/model_loading/liger/cross_entropy.py` pass a `chunk_mem_const` sized
+for chunks of at least `HEAD_CHUNK_ROWS` (1,024) rows, never smaller than Liger's own. On the Lightning head this adds
+448 MiB of transient logits at 8k and 256 MiB at 49,152 rows, and leaves the loss unchanged and the gradients as close
+to an fp32 reference or closer.
+
 In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labels is not None`, so a plain
 `model.eval()` forward with labels materializes full fp32 logits: at 75k eval tokens × 155k vocabulary
 (GLM-4.7-Flash) an allocation of about 43 GiB the training step never hits.
