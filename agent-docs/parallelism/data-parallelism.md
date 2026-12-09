@@ -78,11 +78,12 @@ raises when comparing EP's fused 3D expert weights against standard 2D weights.
 
 ### Shard groups
 
-Under ZeRO-2 (the default) each shard group is one unit of two consecutive decoder layers (`LAYERS_PER_UNIT`,
+Under ZeRO-2 (the default) each shard group is one unit of four consecutive decoder layers (`LAYERS_PER_UNIT`,
 `halo/distributed/fsdp.py`), beside one group for the module that embeds the input ids and one for the root. A
-unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues half the
-collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
-host-bound step.
+unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues a quarter
+of the collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
+host-bound step. ZeRO-2 keeps every layer gathered from forward to backward anyway; a unit holds the unsharded
+gradients of its layers until its first layer's backward reduce-scatters them.
 
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
 trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so

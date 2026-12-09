@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
-LAYERS_PER_UNIT = 2
+LAYERS_PER_UNIT = 4
 
 
 class IdentityParamSet:
