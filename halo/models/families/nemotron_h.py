@@ -4,6 +4,7 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+from collections.abc import Mapping
 from types import ModuleType
 from typing import NamedTuple
 
@@ -22,6 +23,7 @@ from halo.kernels.mamba_scan import mamba_chunk_scan, mamba_scan_enabled, mamba_
 from halo.kernels.relu_squared import relu_squared_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.graphed_layers import graph_layer_forward
 from halo.models.recompute_replay import ReplayedReluSquared, apply_replayed_linear, recompute_replay_enabled
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -38,6 +40,9 @@ _MAX_PADDED_AREA = 1.25
 # One owner for every mixer's scan slot: the scope hands slots out in call order, and a checkpoint frame holds each
 # mixer's scan once, in the same order in both passes.
 _SCAN_REPLAY_OWNER = object()
+# The block's inputs a CUDA graph cannot freeze: a cache, and the document ids of a multi-document row. The rest of a
+# training call's keywords (the loss normalizer, attention's varlen set) never reach the Mamba mixer.
+_UNGRAPHABLE_MAMBA_INPUTS = ("cache", "seq_idx")
 
 
 def _scan_replay_fits(hidden_states: torch.Tensor, B: torch.Tensor, chunk_size: int) -> bool:
@@ -275,6 +280,14 @@ def _patch_mamba_mixer() -> None:
     patch_layer_forward(mixer_cls, forward)
 
 
+def _graphable_mamba_call(block: nn.Module, kwargs: Mapping) -> bool:
+    """A Mamba block's mixer reads its hidden states, padding mask, cache and ``seq_idx``; a cache, a cache to fill or a
+    multi-document row keeps it eager."""
+    if block.block_type != "linear_attention" or not isinstance(kwargs.get("attention_mask"), torch.Tensor | None):
+        return False
+    return not kwargs.get("use_cache") and all(kwargs.get(name) is None for name in _UNGRAPHABLE_MAMBA_INPUTS)
+
+
 def _patch_gated_rmsnorm() -> None:
     """Replace the mixer's eager ``NemotronHRMSNormGated`` with the fused kernel where the width and row count tile it,
     else the eager body. Idempotent by a marker on the forward, so a re-import cannot wrap it twice."""
@@ -421,6 +434,11 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -431,6 +449,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_relu_squared(nemotron_modeling.NemotronHExperts)
     _patch_relu_squared(nemotron_modeling.NemotronHMLP)
     _patch_replayed_linears(mixer_cls, ("in_proj", "out_proj"))
+    graph_layer_forward(nemotron_modeling.NemotronHBlock, _graphable_mamba_call)
     _patch_replayed_linears(nemotron_modeling.NemotronHMLP, ("up_proj", "down_proj"))
     _patch_replayed_linears(nemotron_modeling.NemotronHAttention, ("q_proj", "k_proj", "v_proj", "o_proj"))
     _patch_radio_layer_scale()
@@ -439,5 +458,5 @@ def apply_nemotron_h_patches() -> None:
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its gated mixer norm, its experts' relu2, its "
             "time-step limit, "
-            "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "Radio's lambda1, PEFT's Mamba target check to admit out_proj, and its Mamba blocks to train through CUDA graphs"
         )
