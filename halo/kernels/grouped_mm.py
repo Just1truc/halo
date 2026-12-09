@@ -16,10 +16,9 @@ def replay_budget_ok(device: torch.device, num_bytes: int) -> bool:
     """Whether caching ``num_bytes`` more keeps this rank's allocation under ``HALO_RECOMPUTE_REPLAY_FRACTION`` of the
     device. Read at the moment of the cache, so the caches bound themselves as the step's activations grow."""
     total = torch.cuda.get_device_properties(device).total_memory
-    return (
-        torch.cuda.memory_allocated(device) + num_bytes
-        <= env_float("HALO_RECOMPUTE_REPLAY_FRACTION", REPLAY_MEMORY_FRACTION) * total
-    )
+    # torch.cuda.memory_allocated flattens every allocator stat in Python (~40 us); this reads the same counter in ~6.
+    allocated = torch._C._cuda_memoryStats(device.index)["allocated_bytes"]["all"]["current"]
+    return allocated + num_bytes <= env_float("HALO_RECOMPUTE_REPLAY_FRACTION", REPLAY_MEMORY_FRACTION) * total
 
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
