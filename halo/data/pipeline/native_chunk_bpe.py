@@ -1,7 +1,7 @@
 """The C build of the chunk-cached encoder (``native_chunk_bpe.c``): compiled with the host's C compiler when a
-tokenizer first qualifies, loaded through ctypes and driven one batch of texts at a time. The pre-tokenizer regex runs
-in it as a backtracking program compiled here from the pattern's parse, and the BPE model from the tokenizer's own
-vocabulary and merges."""
+tokenizer first qualifies, loaded through ctypes and driven one batch of texts at a time, without the GIL. The
+pre-tokenizer regex runs in it as a backtracking program compiled here from the pattern's parse, with the classes of
+the characters Python teaches it, and the BPE model from the tokenizer's own vocabulary and merges."""
 
 import ctypes
 import re
@@ -11,12 +11,18 @@ import shlex
 import subprocess
 import sysconfig
 import tempfile
-from collections.abc import Mapping, Sequence
+import threading
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import regex
 from tokenizers import Tokenizer
+
+from halo.data.pipeline.map_cache_key import backend_content_sig
+from halo.hardware import available_cpu_count
 
 _SOURCE = Path(__file__).with_suffix(".c")
 
@@ -24,7 +30,7 @@ _SOURCE = Path(__file__).with_suffix(".c")
 _COMPILE_TIMEOUT_S = 120
 
 # Chunks one call hands back to Python at most; a batch with more is encoded again with the excess cached.
-_REQUESTS_CAP = 1 << 16
+_REQUESTS_CAP = 1 << 12
 
 _OP_CLASS, _OP_SPLIT, _OP_JMP, _OP_MATCH, _OP_LOOKNOT, _OP_LOOK = range(6)
 
@@ -36,6 +42,13 @@ _STAND_IN_BASE = 0xF0000
 
 # Classes one character's mask can tell apart.
 _MAX_CLASSES = 64
+
+# Code points the C encoder is taught at once, and code points up to U+10FFFF.
+_BLOCK = 256
+_CHARS = 0x110000
+
+# Distinct masks the encoder's one-byte ids can name, id 0 naming none.
+_MAX_MASKS = 255
 
 # The stdlib parse's class escapes, as ``regex`` source.
 _CATEGORY_SOURCE = {
@@ -50,6 +63,29 @@ _CATEGORY_SOURCE = {
 _P = ctypes.c_void_p
 _SIZE = ctypes.c_size_t
 _LONG = ctypes.c_long
+
+
+class _Block(ctypes.Structure):
+    """``block_t`` of the C source: one block of texts, what its encoding returns and counts."""
+
+    _fields_ = [
+        ("blob", _P),
+        ("offsets", _P),
+        ("ntexts", _LONG),
+        ("skip", _P),
+        ("rows", ctypes.c_int),
+        ("cap", _LONG),
+        ("eos", _LONG),
+        ("out", _P),
+        ("out_cap", _SIZE),
+        ("lengths", _P),
+        ("requests", _P),
+        ("requests_cap", _SIZE),
+        ("row_offsets", _P),
+        ("nrequests", ctypes.c_int64),
+        ("nrows", ctypes.c_int64),
+        ("written", _LONG),
+    ]
 
 
 class NativeUnavailable(Exception):
@@ -197,13 +233,76 @@ def _program(pattern: str) -> tuple[np.ndarray, np.ndarray, list[regex.Pattern]]
     return np.array(builder.code, np.int32), masks, builder.classes
 
 
+class _CharTeacher:
+    """What Python has taught one C encoder of the characters past ASCII, which its clones share: each block of 256
+    code points is taught once, each character the id of its classes' mask, id 0 for a character this interpreter's
+    Unicode tables leave unassigned, so a chunk holding one still comes back to Python."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int, classes: Sequence[regex.Pattern]):
+        self._lib = lib
+        self._handle = handle
+        self._classes = classes
+        self._taught: set[int] = set()
+        self._mask_ids: dict[int, int] = {}
+        self._lock = threading.Lock()
+
+    def learn(self, text: str) -> None:
+        """Teaches the blocks of ``text``'s characters past ASCII, unless another thread is teaching: the chunk that
+        asked is encoded already, and the next one holding them asks again. Give it only text whose splits ``regex``
+        and the backend agree on; a block whose masks the one-byte ids cannot name stays untaught."""
+        blocks = {ord(char) >> 8 for char in text if char > "\x7f"}.difference(self._taught)
+        if not blocks or not self._lock.acquire(blocking=False):
+            return
+        try:
+            self._teach(sorted(blocks.difference(self._taught)))
+        finally:
+            self._lock.release()
+
+    def learn_blocks(self, blocks: Iterable[int]) -> None:
+        """Teaches ``blocks``, as :meth:`learn` would the characters of each, once any other thread is done teaching."""
+        with self._lock:
+            self._teach(sorted(set(blocks).difference(self._taught)))
+
+    def _teach(self, blocks: list[int]) -> None:
+        if not blocks:
+            return
+        codes = np.array([block * _BLOCK + offset for block in blocks for offset in range(_BLOCK)])
+        chars = list(map(chr, codes.tolist()))
+        assigned = [
+            index
+            for index, char in enumerate(chars)
+            if char > "\x7f" and not "\ud800" <= char <= "\udfff" and unicodedata.category(char) != "Cn"
+        ]
+        joined = "".join(chars[index] for index in assigned)
+        masks = np.zeros(len(assigned), np.uint64)
+        for k, matches in enumerate(self._classes):
+            # One substitution marks each character the class holds with a NUL, which ``joined`` lacks.
+            marked = matches.sub("\0", joined)
+            if len(marked) != len(joined):
+                return
+            masks[np.frombuffer(marked.encode("utf-32-le"), np.uint32) == 0] |= np.uint64(1) << np.uint64(k)
+        new = [mask for mask in dict.fromkeys(masks.tolist()) if mask not in self._mask_ids]
+        if len(self._mask_ids) + len(new) > _MAX_MASKS:
+            return
+        first = len(self._mask_ids) + 1
+        self._mask_ids.update((mask, first + offset) for offset, mask in enumerate(new))
+        new_masks = np.array(new, np.uint64)  # held until C has read it: ``.ctypes.data`` alone keeps no reference
+        self._lib.ncb_set_masks(self._handle, first, new_masks.ctypes.data, len(new_masks))
+        ids = np.zeros(len(codes), np.uint8)
+        ids[assigned] = [self._mask_ids[mask] for mask in masks.tolist()]
+        for row, block in enumerate(blocks):
+            self._lib.ncb_set_block(self._handle, block, ids[row * _BLOCK :].ctypes.data)
+        self._taught.update(blocks)
+
+
 def _compile(directory: str) -> tuple[subprocess.Popen, Path]:
     """Starts the C compiler on ``native_chunk_bpe.c``; the shared library lands in ``directory``."""
     if not _SOURCE.is_file():
         raise NativeUnavailable(f"{_SOURCE.name} is not beside {Path(__file__).name}")
     compiler = shlex.split(sysconfig.get_config_var("CC") or "cc")
     library = Path(directory) / "native_chunk_bpe.so"
-    command = [*compiler, "-O2", "-std=c11", "-shared", "-fPIC", str(_SOURCE), "-o", str(library)]
+    # -O1: gcc builds the library in about 60 % of -O2's time, which the bake waits on, for little slower encoding.
+    command = [*compiler, "-O1", "-std=c11", "-pthread", "-shared", "-fPIC", str(_SOURCE), "-o", str(library)]
     try:
         return subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), library
     except OSError as exc:
@@ -236,59 +335,68 @@ def _load(process: subprocess.Popen, library: Path) -> ctypes.CDLL:
         _P,
         ctypes.c_int,
         _LONG,
+        _LONG,
+        _LONG,
     ]
     lib.ncb_split.restype = _LONG
     lib.ncb_split.argtypes = [_P, ctypes.c_char_p, _SIZE, _P]
     lib.ncb_bpe.restype = _LONG
     lib.ncb_bpe.argtypes = [_P, ctypes.c_char_p, _SIZE, _P]
-    lib.ncb_add_chars.restype = ctypes.c_int
-    lib.ncb_add_chars.argtypes = [_P, _P, _P, _LONG]
-    lib.ncb_trim.restype = None
-    lib.ncb_trim.argtypes = [_P]
+    lib.ncb_set_masks.restype = None
+    lib.ncb_set_masks.argtypes = [_P, _LONG, _P, _LONG]
+    lib.ncb_mark_untaught.restype = None
+    lib.ncb_mark_untaught.argtypes = [_P, _LONG, _P, _LONG, _P]
+    lib.ncb_set_block.restype = None
+    lib.ncb_set_block.argtypes = [_P, _LONG, _P]
+    lib.ncb_clone.restype = _P
+    lib.ncb_clone.argtypes = [_P, _LONG]
     lib.ncb_put_chunk.restype = ctypes.c_int
     lib.ncb_put_chunk.argtypes = [_P, ctypes.c_char_p, _SIZE, ctypes.c_char_p, _SIZE]
-    lib.ncb_batch.restype = _LONG
-    lib.ncb_batch.argtypes = [_P, ctypes.c_char_p, _P, _LONG, _P, _P, _SIZE, _P, _P, _SIZE, _P]
+    lib.ncb_encode_blocks.restype = None
+    lib.ncb_encode_blocks.argtypes = [_P, _LONG, _P, _LONG]
+    lib.ncb_pack_rows.restype = _LONG
+    lib.ncb_pack_rows.argtypes = [_P, _P, _P, _LONG, _LONG, _LONG, _P, _P]
     return lib
 
 
-def _model_json(backend: Tokenizer) -> tuple[bytes, int, int, int]:
-    """The backend's JSON, where its model's vocabulary object and merges list start in it, and a bound on the number
-    of merges (one comma at least separates two)."""
-    serialized = backend.to_str().encode()
+def _model_json(backend: Tokenizer) -> tuple[str, bytes, int, int, int]:
+    """The backend's JSON as text and as bytes, where its model's vocabulary object and merges list start in the
+    bytes, and a bound on the number of merges (one comma at least separates two)."""
+    text = backend.to_str()
+    serialized = text.encode()
     model = serialized.index(b'"model":')
     vocab_at = serialized.index(b'"vocab":', model)
     merges_at = serialized.index(b'"merges":', model)
-    return serialized, vocab_at, merges_at, serialized.count(b",", merges_at) + 1
+    return text, serialized, vocab_at, merges_at, serialized.count(b",", merges_at) + 1
 
 
 class NativeChunkBpe:
-    """One process's C encoder: its chunk and piece caches fill as it encodes. A forked worker inherits the parent's
-    and fills its own copy."""
+    """A C encoder: its chunk and piece caches fill as it encodes. One thread uses it at a time; :meth:`clone` gives
+    another thread one that shares its tables and fills caches of its own. A forked worker inherits the parent's and
+    fills its own copy."""
 
-    def __init__(self, lib: ctypes.CDLL, handle: int, classes: list[regex.Pattern], buffers: tuple):
+    def __init__(
+        self, lib: ctypes.CDLL, handle: int, cache_limit: int, teacher: _CharTeacher, content_sig: str, tables: object
+    ):
+        self.content_sig = content_sig  # the backend's, as built (:func:`backend_content_sig`)
         self._lib = lib
         self._handle = handle
-        self._classes = classes
-        self._known: set[str] = set()
-        self._buffers = buffers  # kept alive for the encoder's tables, which copy them
-        self._requests = np.empty(4 * _REQUESTS_CAP, np.uint32)
+        self._cache_limit = cache_limit
+        self._teacher = teacher
+        self._tables = tables  # what the handle's tables live in: the arrays they copy, or the encoder cloned
+
+    def clone(self) -> "NativeChunkBpe":
+        """An encoder on this one's tables, the characters taught to either included, with empty caches, for another
+        thread."""
+        handle = self._lib.ncb_clone(self._handle, self._cache_limit)
+        if not handle:
+            raise MemoryError("the C encoder could not allocate a clone's caches")
+        return NativeChunkBpe(self._lib, handle, self._cache_limit, self._teacher, self.content_sig, self)
 
     def learn(self, text: str) -> None:
-        """Teaches the encoder the classes of ``text``'s characters past ASCII, which a chunk then needs no Python for.
-        Give it only characters whose splits ``regex`` and the backend agree on."""
-        new = [char for char in set(text).difference(self._known) if char > "\x7f"]
-        if not new:
-            return
-        joined = "".join(new)  # one scan per class marks every new character it holds
-        masks = np.zeros(len(new), np.uint64)
-        for k, matches in enumerate(self._classes):
-            held = np.fromiter((match.start() for match in matches.finditer(joined)), np.int64)
-            masks[held] |= np.uint64(1) << np.uint64(k)
-        cps = np.fromiter(map(ord, new), np.uint32, len(new))
-        if self._lib.ncb_add_chars(self._handle, cps.ctypes.data, masks.ctypes.data, len(new)):
-            raise MemoryError("the C encoder could not grow its character table")
-        self._known.update(new)
+        """Teaches the encoder and its clones the classes of ``text``'s characters past ASCII and of those beside them
+        (:class:`_CharTeacher`), which a chunk then needs no Python for."""
+        self._teacher.learn(text)
 
     def split(self, text: bytes) -> list[int] | None:
         """The piece ends, in bytes, of a text as the program splits it; None when a run is left unmatched or a
@@ -305,32 +413,92 @@ class NativeChunkBpe:
             raise ValueError(f"the C BPE takes 1 to 512 bytes, got {len(word)}")
         return ids[:count].tolist()
 
-    def trim(self) -> None:
-        """Empties a cache past its entry limit; call between batches."""
-        self._lib.ncb_trim(self._handle)
-
     def put_chunk(self, chunk: bytes, ids: bytes) -> None:
         """Caches a chunk's int32 ids, encoded outside the C encoder."""
         if self._lib.ncb_put_chunk(self._handle, chunk, len(chunk), ids, len(ids) // 4):
             raise MemoryError("the C encoder could not grow its chunk cache")
 
-    def encode(self, blob: bytes, offsets: np.ndarray, skip: np.ndarray) -> tuple[np.ndarray, np.ndarray, list | None]:
-        """Every text's int32 ids in one buffer, each text's count (0 where ``skip`` is set), and the
+    def encode(
+        self, blob: int, offsets: np.ndarray, skip: np.ndarray, rows: tuple[int | None, int | None] | None = None
+    ) -> tuple[np.ndarray, np.ndarray, list | None, np.ndarray | None]:
+        """Every text's int32 ids in one buffer, each text's count (0 where ``skip`` is set), the
         ``[text, position, start, length]`` of each chunk left for Python to encode and insert at that position in the
-        text's ids; None for the last when there are more than :data:`_REQUESTS_CAP`."""
-        ids = np.empty(len(blob) + 1, np.int32)
-        lengths = np.zeros(len(skip), np.int64)
-        count = np.zeros(1, np.int64)
-        total = self._lib.ncb_batch(
-            self._handle, blob, offsets.ctypes.data, len(skip), skip.ctypes.data, ids.ctypes.data, len(ids),
-            lengths.ctypes.data, self._requests.ctypes.data, _REQUESTS_CAP, count.ctypes.data,
+        text's ids (None when there are more than :data:`_REQUESTS_CAP`), and None. Text ``i`` is the UTF-8 bytes from
+        ``offsets[i]`` to ``offsets[i + 1]`` past the address ``blob``. Given ``rows``, a ``(cap, eos)`` pair, and no
+        chunk left to Python, the buffer instead holds the rows :meth:`pack_rows` makes, and the last item their
+        offsets, all in the one C call."""
+        return self.encode_blocks([self], [(blob, offsets, skip, rows)])[0]
+
+    def encode_blocks(
+        self,
+        encoders: Sequence["NativeChunkBpe"],
+        blocks: Sequence[tuple[int, np.ndarray, np.ndarray, tuple[int | None, int | None] | None]],
+        learn: bool = False,
+    ) -> list[tuple[np.ndarray, np.ndarray, list | None, np.ndarray | None]]:
+        """:meth:`encode` of each ``(blob, offsets, skip, rows)`` block, in one C call that holds no GIL and runs one
+        thread per encoder of ``encoders``, clones of one encoder that no other thread uses meanwhile. With ``learn``,
+        a pass of those threads first finds the blocks of 256 code points the texts' characters fall in that no
+        character was taught for, which :meth:`learn` then teaches, so a chunk holding them needs no Python."""
+        layout, buffers = (_Block * len(blocks))(), []
+        for block, (blob, offsets, skip, rows) in zip(layout, blocks, strict=True):
+            eos = -1 if rows is None or rows[1] is None else rows[1]
+            ids = np.empty(
+                int(offsets[-1] - offsets[0]) + (len(skip) if rows is not None and eos >= 0 else 0) + 1, np.int32
+            )
+            lengths = np.zeros(len(skip), np.int64)
+            requests = np.empty(4 * _REQUESTS_CAP, np.uint32)
+            row_offsets = np.empty(len(skip) + 1, np.int32)
+            offsets = np.ascontiguousarray(offsets, np.int64)
+            skip = np.ascontiguousarray(skip, np.uint8)
+            buffers.append((ids, lengths, requests, row_offsets, offsets, skip))
+            block.blob, block.offsets, block.ntexts, block.skip = (
+                blob,
+                offsets.ctypes.data,
+                len(skip),
+                skip.ctypes.data,
+            )
+            block.rows = rows is not None
+            block.cap = -1 if rows is None or rows[0] is None else rows[0]
+            block.eos = eos
+            block.out, block.out_cap, block.lengths = ids.ctypes.data, len(ids), lengths.ctypes.data
+            block.requests, block.requests_cap = requests.ctypes.data, _REQUESTS_CAP
+            block.row_offsets = row_offsets.ctypes.data
+        handles = (_P * len(encoders))(*(encoder._handle for encoder in encoders))
+        if learn:
+            marks = np.zeros(_CHARS >> 8, np.uint8)
+            self._lib.ncb_mark_untaught(handles, len(encoders), layout, len(blocks), marks.ctypes.data)
+            if marks.any():
+                self._teacher.learn_blocks(np.flatnonzero(marks).tolist())
+        self._lib.ncb_encode_blocks(handles, len(encoders), layout, len(blocks))
+        results = []
+        for block, (ids, lengths, requests, row_offsets, _, _) in zip(layout, buffers, strict=True):
+            if block.written < 0:
+                raise RuntimeError("the C encoder wrote more ids than the text has bytes")
+            if block.nrows >= 0:
+                results.append((ids[: block.written], lengths, [], row_offsets[: block.nrows + 1]))
+            elif block.nrequests > _REQUESTS_CAP:
+                results.append((ids[: block.written], lengths, None, None))
+            else:
+                asked = requests[: 4 * block.nrequests].reshape(-1, 4).tolist()
+                results.append((ids[: block.written], lengths, asked, None))
+        return results
+
+    def pack_rows(
+        self, ids: np.ndarray, counts: np.ndarray, cap: int | None, eos: int | None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The rows a bake writes from texts' int32 ``ids``, ``counts`` of them per text in order: a text without ids
+        left out, the first ``cap`` of each kept (all when None), then ``eos`` (none when None); their ids and int32
+        offsets."""
+        ids = np.ascontiguousarray(ids, np.int32)
+        packed = np.empty(len(ids) + len(counts) + 1, np.int32)
+        counts = np.ascontiguousarray(counts, np.int64)
+        row_offsets = np.empty(len(counts) + 1, np.int32)
+        nrows = np.zeros(1, np.int64)
+        kept = self._lib.ncb_pack_rows(
+            ids.ctypes.data, packed.ctypes.data, counts.ctypes.data, len(counts), -1 if cap is None else cap,
+            -1 if eos is None else eos, row_offsets.ctypes.data, nrows.ctypes.data,
         )  # fmt: skip
-        if total < 0:
-            raise RuntimeError("the C encoder wrote more ids than the text has bytes")
-        requests = int(count[0])
-        if requests > _REQUESTS_CAP:
-            return ids[:total], lengths, None
-        return ids[:total], lengths, self._requests[: 4 * requests].reshape(-1, 4).tolist()
+        return packed[:kept], row_offsets[: int(nrows[0]) + 1]
 
 
 def build_native_chunk_bpe(
@@ -339,25 +507,33 @@ def build_native_chunk_bpe(
     byte_level: Mapping[int, str],
     whitespace: Sequence[str],
     cache_limit: int,
+    shared_limit: int,
 ) -> NativeChunkBpe:
     """The C encoder for ``backend``'s plain BPE model behind a ByteLevel pre-tokenizer whose regex is ``pattern``;
-    ``whitespace`` holds every character the chunk cut counts as whitespace. Raises :class:`NativeUnavailable` when
-    the host has no working C compiler or the pattern uses what the program does not run."""
+    ``whitespace`` holds every character the chunk cut counts as whitespace. The encoder and its clones cache up to
+    ``shared_limit`` chunks together, then up to ``cache_limit`` chunks and pieces each. Raises
+    :class:`NativeUnavailable` when the host has no working C compiler or the pattern uses what the program does not
+    run."""
     code, classes, matchers = _program(pattern)
     with tempfile.TemporaryDirectory(prefix="halo-native-chunk-bpe-") as directory:
         process, library = _compile(directory)
-        serialized, vocab_at, merges_at, nmerges = _model_json(backend)
+        text, serialized, vocab_at, merges_at, nmerges = _model_json(backend)
         byte_of = np.full(512, -1, np.int16)
         for byte, char in byte_level.items():
             byte_of[ord(char)] = byte
         spaces = np.fromiter(map(ord, whitespace), np.uint32, len(whitespace))
         lib = _load(process, library)  # the library stays mapped once its file is gone
     buffers = (code, classes, spaces, byte_of)
-    handle = lib.ncb_new(
-        code.ctypes.data, len(code), classes.ctypes.data, len(classes), spaces.ctypes.data, len(spaces), serialized,
-        len(serialized), vocab_at, backend.get_vocab_size(with_added_tokens=False), merges_at, nmerges,
-        byte_of.ctypes.data, int(bool(backend.model.ignore_merges)), cache_limit,
-    )  # fmt: skip
+    with ThreadPoolExecutor(1) as pool:  # the C tables build without the GIL while the serialization is hashed
+        built = pool.submit(
+            lib.ncb_new, code.ctypes.data, len(code), classes.ctypes.data, len(classes), spaces.ctypes.data,
+            len(spaces), serialized, len(serialized), vocab_at, backend.get_vocab_size(with_added_tokens=False),
+            merges_at, nmerges, byte_of.ctypes.data, int(bool(backend.model.ignore_merges)), cache_limit,
+            shared_limit, available_cpu_count(),
+        )  # fmt: skip
+        content_sig = backend_content_sig(text)
+        handle = built.result()
     if not handle:
         raise NativeUnavailable("the vocabulary misses a byte or a merge names a token it lacks")
-    return NativeChunkBpe(lib, handle, matchers, buffers)
+    teacher = _CharTeacher(lib, handle, matchers)
+    return NativeChunkBpe(lib, handle, cache_limit, teacher, content_sig, buffers)

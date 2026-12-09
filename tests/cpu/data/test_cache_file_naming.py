@@ -30,9 +30,9 @@ from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import (
     CACHE_KEY_ATTR,
-    _backend_content_sig,
     _closure_fingerprint,
     _tokenizer_content_sig,
+    backend_content_sig,
     function_cache_id,
     kwargs_fingerprint,
     map_cache_file_name,
@@ -375,11 +375,11 @@ def test_a_backend_header_holding_more_than_its_state_is_parsed():
     """The header is cut off unread only while it holds nothing but the version and the per-call state; content
     before ``added_tokens`` must still key the cache, and the state must still be dropped."""
     body = ',"added_tokens":[],"model":{"vocab":{"a":0}}}'
-    plain = _backend_content_sig('{"version":"1.0","truncation":null,"padding":null' + body)
-    assert plain == _backend_content_sig('{"version":"1.0","truncation":{"max_length":2},"padding":null' + body)
+    plain = backend_content_sig('{"version":"1.0","truncation":null,"padding":null' + body)
+    assert plain == backend_content_sig('{"version":"1.0","truncation":{"max_length":2},"padding":null' + body)
     normalized = '{"version":"1.0","normalizer":{"type":"NFC"},"truncation":%s' + body
-    assert _backend_content_sig(normalized % "null") == _backend_content_sig(normalized % '{"max_length":2}')
-    assert _backend_content_sig(normalized % "null") != plain, "content in the header must key a different cache"
+    assert backend_content_sig(normalized % "null") == backend_content_sig(normalized % '{"max_length":2}')
+    assert backend_content_sig(normalized % "null") != plain, "content in the header must key a different cache"
 
 
 _TEMPLATED_SIG_PROBE = """

@@ -21,11 +21,17 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_filter,
+    coordinated_map,
+    coordinated_threaded_map,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
     build_text_batch_processor,
+    build_text_block_processor,
     build_text_row_processor,
     text_render_kwargs,
 )
@@ -248,27 +254,34 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    map_kwargs = {}
-    processor = _row_processor(config, tokenizer, eos_token_ids)
+    desc, num_proc = f"tokenizing {split_name}", resolve_map_num_proc(config.num_proc)
     batched = config.mode == "text" and config.text_batch_size > 0
-    if batched:
-        processor = build_text_batch_processor(
-            tokenizer,
-            config.max_length,
-            text_field=config.text_field,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
+    text_kwargs = {
+        "text_field": config.text_field,
+        "append_eos": config.append_eos,
+        "truncate": not config.pack_sequences,
+    }
+    block_processor = build_text_block_processor(tokenizer, config.max_length, **text_kwargs) if batched else None
+    if block_processor is not None:
+        # Each worker the map would fork is a thread instead, and every source column goes, as below.
+        tokenized = coordinated_threaded_map(
+            dataset, block_processor, desc, num_proc, config.text_batch_size, [config.text_field]
         )
-        map_kwargs = {"batched": True, "batch_size": config.text_batch_size}
-    tokenized = coordinated_map(
-        dataset,
-        processor,
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        **map_kwargs,
-    )
+    else:
+        map_kwargs = {}
+        processor = _row_processor(config, tokenizer, eos_token_ids)
+        if batched:
+            processor = build_text_batch_processor(tokenizer, config.max_length, **text_kwargs)
+            map_kwargs = {"batched": True, "batch_size": config.text_batch_size}
+        tokenized = coordinated_map(
+            dataset,
+            processor,
+            desc=desc,
+            num_proc=num_proc,
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            **map_kwargs,
+        )
     rejection = {
         "stage": "tokenization",
         "cause": (

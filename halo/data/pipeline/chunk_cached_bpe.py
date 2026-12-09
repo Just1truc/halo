@@ -6,14 +6,18 @@ import array
 import itertools
 import json
 import logging
+import queue
 import re
 import re._constants as sre_constants
 import re._parser as sre_parser
 import unicodedata
 import weakref
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import regex
 from tokenizers import Tokenizer, models
 
@@ -31,6 +35,9 @@ _SPACE_AFTER_WHITESPACE = re.compile(r" (?<=\s )")
 
 # Entries a cache holds before it is emptied, about 150 bytes each; a worker's corpus share rarely holds more.
 _CACHE_LIMIT = 1 << 20
+
+# Chunks and pieces the C encoder's threads cache together, about 80 bytes each, before each caches more on its own.
+_SHARED_CACHE_LIMIT = 1 << 22
 
 # Every character ``str.isspace`` accepts, which is what ``\s`` and ``\S`` mean to the stdlib ``re`` cutting chunks.
 _WHITESPACE = "".join(c for c in map(chr, range(0x3001)) if c.isspace())
@@ -377,14 +384,35 @@ class _ChunkIds(dict):
         return ids
 
 
+class _ColumnPart(NamedTuple):
+    """One Arrow string array of a column as the C encoder reads it: its data's address and bytes, each row's byte
+    offsets, the rows it skips (null or empty) and those the backend encodes, and a row's text."""
+
+    blob: int
+    data: memoryview
+    offsets: np.ndarray
+    blank: np.ndarray
+    backend: np.ndarray
+    text_of: Callable[[int], str]
+
+
+def _packed_rows(rows: tuple[int | None, int | None] | None, backend: np.ndarray) -> tuple | None:
+    """``rows``, the (cap, eos) the C encoder packs the rows with; None when a row goes to the backend, whose ids come
+    after the call."""
+    return rows if rows is not None and not backend.any() else None
+
+
 class ChunkCachedBpe:
     """``backend.encode_batch_fast(texts, add_special_tokens=False)``'s ids as :func:`int32_ids` bytes per text, from
     cached chunk ids where it can, so a text's ids are one join of its chunks' bytes. With ``native``, the C encoder
-    encodes each batch and hands back only the chunks it cannot split, which this encodes."""
+    encodes and hands back only the chunks it cannot split, which this encodes; it then also encodes Arrow text columns
+    (:meth:`encode_column`) on C threads of its own, and callers may share it across threads."""
 
     def __init__(self, backend: Tokenizer, pattern: str, native: NativeChunkBpe | None = None):
         self._backend = backend
         self._native = native
+        # C encoders no thread holds, each with its own caches; ``native`` itself only lends them its tables.
+        self._free_natives: queue.SimpleQueue[NativeChunkBpe] = queue.SimpleQueue()
         extracted = [
             token.content
             for token in backend.get_added_tokens_decoder().values()
@@ -393,11 +421,20 @@ class ChunkCachedBpe:
         # The backend cuts an added token out of a text before pre-tokenization; none holds a space, so none spans a
         # cut.
         self._added_tokens = re.compile("|".join(map(re.escape, extracted))) if extracted else None
+        # The same alternation for Arrow's RE2, each character an escape.
+        self._added_tokens_re2 = (
+            "|".join("".join(f"\\x{{{ord(char):x}}}" for char in token) for token in extracted) if extracted else None
+        )
         splitter, piece_ids = regex.compile(pattern), _PieceIds(backend.model)
         ascii_splitter = _ascii_splitter(pattern, splitter)
         self._chunk_ids = _ChunkIds(splitter, ascii_splitter, piece_ids, "").__getitem__
         # Chunks after a space, keyed without it, for the texts ``str.split(" ")`` cuts.
         self._spaced_chunk_ids = _ChunkIds(splitter, ascii_splitter, piece_ids, " ").__getitem__
+
+    @property
+    def native_content_sig(self) -> str | None:
+        """The backend's content signature as the C encoder was built from it; None without the C encoder."""
+        return self._native.content_sig if self._native is not None else None
 
     def encode(self, texts: list[str]) -> list[bytes]:
         if self._native is not None:
@@ -424,60 +461,227 @@ class ChunkCachedBpe:
                 encoded[index] = int32_ids(encoding.ids)
         return encoded
 
+    def encode_column(
+        self,
+        texts: pa.Array | pa.ChunkedArray,
+        cap: int | None,
+        eos_id: int | None,
+        threads: int,
+        block_rows: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The rows a bake writes from an Arrow ``string`` or ``large_string`` column: each row's ids as :meth:`encode`
+        gives them, the first ``cap`` kept (all when None), then ``eos_id`` (none when None), a row without ids left
+        out; their int32 ids and int32 offsets. The C encoder runs blocks of at most ``block_rows`` rows on
+        ``threads`` threads in one call that holds no GIL; Python then encodes the chunks it hands back. Needs the C
+        encoder."""
+        parts = [self._column_part(chunk) for chunk in getattr(texts, "chunks", [texts]) if len(chunk)]
+        blocks = [
+            (part, start, min(start + block_rows, len(part.blank)))
+            for part in parts
+            for start in range(0, len(part.blank), block_rows)
+        ]
+        if not blocks:
+            return np.zeros(0, np.int32), np.zeros(1, np.int32)
+        natives = [self._take_native() for _ in range(min(threads, len(blocks)) or 1)]
+        try:
+            results = natives[0].encode_blocks(
+                natives,
+                [
+                    (
+                        part.blob,
+                        part.offsets[start : end + 1],
+                        part.blank[start:end] | part.backend[start:end],
+                        _packed_rows((cap, eos_id), part.backend[start:end]),
+                    )
+                    for part, start, end in blocks
+                ],
+                learn=True,
+            )
+            encoded = [
+                self._finish_rows(
+                    natives[0],
+                    part.blob,
+                    part.data,
+                    part.offsets[start : end + 1],
+                    part.blank[start:end],
+                    part.backend[start:end].copy(),
+                    part.text_of,
+                    start,
+                    (cap, eos_id),
+                    result,
+                )  # fmt: skip
+                for (part, start, end), result in zip(blocks, results, strict=True)
+            ]
+        finally:
+            for native in natives:
+                self._free_natives.put(native)
+        if len(encoded) == 1:
+            return encoded[0]
+        shifts = np.cumsum([0] + [len(ids) for ids, _ in encoded], dtype=np.int64)
+        if shifts[-1] > np.iinfo(np.int32).max:
+            raise ValueError(
+                f"one table of rows holds {shifts[-1]} ids, past the int32 offsets of an Arrow list column: set "
+                "max_length to cut its documents, or split the source's longest texts"
+            )
+        row_offsets = [np.zeros(1, np.int32)]
+        row_offsets += [offsets[1:] + shift for (_, offsets), shift in zip(encoded, shifts[:-1], strict=True)]
+        return np.concatenate([ids for ids, _ in encoded]), np.concatenate(row_offsets).astype(np.int32)
+
+    def _column_part(self, texts: pa.Array) -> _ColumnPart:
+        width = np.int64 if pa.types.is_large_string(texts.type) else np.int32
+        _, offsets, data = texts.buffers()
+        offsets = np.frombuffer(offsets, width)[texts.offset : texts.offset + len(texts) + 1].astype(np.int64)
+        blank = offsets[1:] == offsets[:-1]
+        if texts.null_count:
+            blank |= texts.is_null().to_numpy(zero_copy_only=False)
+        backend = np.zeros(len(texts), bool)
+        if self._added_tokens_re2 is not None:
+            found = pc.match_substring_regex(texts, self._added_tokens_re2).fill_null(False)
+            backend |= found.to_numpy(zero_copy_only=False)
+        return _ColumnPart(
+            data.address if data is not None else 0,
+            memoryview(data) if data is not None else memoryview(b""),
+            offsets,
+            blank & ~backend,
+            backend,
+            lambda row: texts[row].as_py(),
+        )
+
+    def _take_native(self) -> NativeChunkBpe:
+        """A C encoder no other thread holds, to give back to :attr:`_free_natives`."""
+        try:
+            return self._free_natives.get_nowait()
+        except queue.Empty:
+            return self._native.clone()
+
     def _encode_natively(self, texts: list[str]) -> list[bytes]:
-        native, added = self._native, self._added_tokens
-        skip = np.zeros(len(texts), np.uint8)
-        raws = []
+        added = self._added_tokens.search if self._added_tokens is not None else None
+        raws, backend = [], np.zeros(len(texts), bool)
         for index, text in enumerate(texts):
             try:
                 raws.append(text.encode())
             except UnicodeEncodeError:  # a lone surrogate, which the backend refuses on its own terms
                 raws.append(b"")
-                skip[index] = 1
-            if added is not None and added.search(text):
-                skip[index] = 1
+                backend[index] = True
+            if added is not None and added(text):
+                backend[index] = True
         offsets = np.zeros(len(raws) + 1, np.int64)
         np.cumsum(np.fromiter(map(len, raws), np.int64, len(raws)), out=offsets[1:])
-        blob = b"".join(raws)
-        native.trim()
-        ids, lengths, requests = native.encode(blob, offsets, skip)
-        if requests is None:  # more chunks for Python than one call returns: halve the batch
-            if len(texts) == 1:
-                return [int32_ids(self._backend.encode(texts[0], add_special_tokens=False).ids)]
-            half = len(texts) // 2
-            return self._encode_natively(texts[:half]) + self._encode_natively(texts[half:])
-        ends = np.cumsum(lengths).tolist()
-        encoded = [ids[end - length : end].tobytes() for end, length in zip(ends, lengths.tolist(), strict=True)]
+        blob = np.frombuffer(b"".join(raws) or b"\0", np.uint8)
+        blank = (offsets[1:] == offsets[:-1]) & ~backend
+        ids, counts = self._encode_rows(blob.ctypes.data, memoryview(blob), offsets, blank, backend, texts.__getitem__)
+        ends = np.cumsum(counts).tolist()
+        return [ids[end - count : end].tobytes() for end, count in zip(ends, counts.tolist(), strict=True)]
+
+    def _encode_rows(
+        self,
+        blob: int,
+        data: memoryview,
+        offsets: np.ndarray,
+        blank: np.ndarray,
+        backend: np.ndarray,
+        text_of: Callable[[int], str],
+        rows: tuple[int | None, int | None] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Each row's ids and count from a C encoder no other thread holds: row ``i`` is the UTF-8 bytes from
+        ``offsets[i]`` to ``offsets[i + 1]`` past the address ``blob`` (``data`` from there), none where ``blank`` is
+        set, the backend's of ``text_of(i)`` where ``backend`` is set or the row holds a chunk the cache refuses.
+        Given ``rows``, a ``(cap, eos)`` pair, the rows :meth:`NativeChunkBpe.pack_rows` makes of them instead."""
+        native = self._take_native()
+        try:
+            return self._encode_rows_with(native, blob, data, offsets, blank, backend.copy(), text_of, 0, rows)
+        finally:
+            self._free_natives.put(native)
+
+    def _encode_rows_with(
+        self,
+        native: NativeChunkBpe,
+        blob: int,
+        data: memoryview,
+        offsets: np.ndarray,
+        blank: np.ndarray,
+        backend: np.ndarray,
+        text_of: Callable[[int], str],
+        first: int,
+        rows: tuple[int | None, int | None] | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        result = native.encode(blob, offsets, blank | backend, _packed_rows(rows, backend))
+        return self._finish_rows(native, blob, data, offsets, blank, backend, text_of, first, rows, result)
+
+    def _finish_rows(
+        self,
+        native: NativeChunkBpe,
+        blob: int,
+        data: memoryview,
+        offsets: np.ndarray,
+        blank: np.ndarray,
+        backend: np.ndarray,
+        text_of: Callable[[int], str],
+        first: int,
+        rows: tuple[int | None, int | None] | None,
+        result: tuple[np.ndarray, np.ndarray, list | None, np.ndarray | None],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """:meth:`_encode_rows_with` from what the C encoder made of the rows, ``result`` as
+        :meth:`NativeChunkBpe.encode` returns it."""
+        ids, counts, requests, row_offsets = result
+        if row_offsets is not None:
+            return ids, row_offsets
+        if requests is None:  # more chunks for Python than one call returns: halve the rows
+            if len(blank) == 1:
+                backend[0] = True
+            else:
+                half = len(blank) // 2
+                head = self._encode_rows_with(
+                    native, blob, data, offsets[: half + 1], blank[:half], backend[:half], text_of, first, None
+                )
+                tail = self._encode_rows_with(
+                    native, blob, data, offsets[half:], blank[half:], backend[half:], text_of, first + half, None
+                )
+                return self._packed(
+                    native, np.concatenate([head[0], tail[0]]), np.concatenate([head[1], tail[1]]), rows
+                )
         inserts: dict[int, list[tuple[int, bytes]]] = {}
-        for text, position, start, length in requests:
-            if skip[text]:
+        for row, position, start, length in requests or ():
+            if backend[row]:
                 continue
-            chunk = blob[offsets[text] + start : offsets[text] + start + length]
+            at = int(offsets[row]) + start
+            chunk = bytes(data[at : at + length])
             chunk_text = chunk.decode()
             try:
                 chunk_ids = self._chunk_ids(chunk_text)
             except _BackendOnly:
-                skip[text] = 1
+                backend[row] = True
                 continue
             native.put_chunk(chunk, chunk_ids)
-            # Its characters are assigned here, so the regex engines agree on them: the next chunk holding them stays
-            # in C.
+            # Its characters are assigned here, so the regex engines agree on them: the next chunk holding them, or
+            # their neighbours, stays in C, in every thread.
             native.learn(chunk_text)
-            inserts.setdefault(text, []).append((position * 4, chunk_ids))
-        for text, pieces in inserts.items():
-            if skip[text]:
+            inserts.setdefault(row, []).append((position, chunk_ids))
+        refused = np.flatnonzero(backend).tolist()
+        if not inserts and not refused:
+            return self._packed(native, ids, counts, rows)
+        texts = np.split(ids, np.cumsum(counts)[:-1])
+        for row, pieces in inserts.items():
+            if backend[row]:
                 continue
-            own, parts, at = encoded[text], [], 0
+            own, parts, at = texts[row], [], 0
             for position, chunk_ids in pieces:
-                parts += [own[at:position], chunk_ids]
+                parts += [own[at:position], np.frombuffer(chunk_ids, np.int32)]
                 at = position
-            encoded[text] = b"".join(parts) + own[at:]
-        refused = np.flatnonzero(skip).tolist()
+            texts[row] = np.concatenate([*parts, own[at:]])
         if refused:
-            backend_ids = self._backend.encode_batch_fast([texts[i] for i in refused], add_special_tokens=False)
-            for index, encoding in zip(refused, backend_ids, strict=True):
-                encoded[index] = int32_ids(encoding.ids)
-        return encoded
+            encodings = self._backend.encode_batch_fast(
+                [text_of(first + row) for row in refused], add_special_tokens=False
+            )
+            for row, encoding in zip(refused, encodings, strict=True):
+                texts[row] = np.array(encoding.ids, np.int32)
+        return self._packed(native, np.concatenate(texts), np.fromiter(map(len, texts), np.int64, len(texts)), rows)
+
+    @staticmethod
+    def _packed(
+        native: NativeChunkBpe, ids: np.ndarray, counts: np.ndarray, rows: tuple[int | None, int | None] | None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return (ids, counts) if rows is None else native.pack_rows(ids, counts, *rows)
 
 
 def _native_encoder(pattern: str, backend: Tokenizer) -> NativeChunkBpe | None:
@@ -485,7 +689,7 @@ def _native_encoder(pattern: str, backend: Tokenizer) -> NativeChunkBpe | None:
     assigned character of the probe texts, in :data:`_ASCII_CONTEXTS`; None, warned once per reason, where the host or
     the pattern rules it out."""
     try:
-        native = build_native_chunk_bpe(pattern, backend, _BYTE_LEVEL, _WHITESPACE, _CACHE_LIMIT)
+        native = build_native_chunk_bpe(pattern, backend, _BYTE_LEVEL, _WHITESPACE, _CACHE_LIMIT, _SHARED_CACHE_LIMIT)
         probed = {char for text in _PROBE_TEXTS for char in text if unicodedata.category(char) != "Cn"}
         native.learn("".join(probed))
         splitter = regex.compile(pattern)

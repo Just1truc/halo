@@ -1,8 +1,10 @@
-"""Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
-deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
+"""Rank-coordinated dataset map, threaded map, filter, whole-dataset transform and pack: the load rank runs each
+operation to a deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all
+ranks share."""
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -10,6 +12,7 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -45,6 +48,15 @@ _scratch_cache_dir: str | None = None
 # The callables of this process's running multi-worker maps, by cache name: a worker forked during one reads its
 # callable from its copy of this table instead of rebuilding it from the pickled bytes.
 _forked_worker_callables: dict[str, Callable] = {}
+
+# Blocks per thread in one table of a threaded map, and the tables encoding while the rows of the last are written:
+# one table's Python work runs while the other's C threads encode, so no core waits on the GIL between tables.
+_BLOCKS_PER_THREAD = 4
+_TABLES_IN_FLIGHT = 2
+
+# Bytes of text a threaded map's table holds unless one row alone holds more: a byte-level BPE makes at most one id per
+# byte, so the token rows of a table, an EOS each, stay within the int32 offsets of an Arrow list column.
+_TABLE_TEXT_BYTES = 1 << 30
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -107,6 +119,14 @@ def resolve_map_num_proc(configured: int | None) -> int:
 def _maps_in_workers(num_proc: int | None) -> bool:
     """At 1 or below ``datasets`` gets ``None`` and maps in process."""
     return num_proc is not None and num_proc > 1
+
+
+def _rank_share(num_proc: int | None) -> int | None:
+    """The workers this rank maps with: a follower computes only on a per-rank key, when all the node's followers map
+    at once, so each takes its share."""
+    if _maps_in_workers(num_proc) and not is_fs_load_rank():
+        return max(1, num_proc // get_local_world_size())
+    return num_proc
 
 
 def datasets_cache_dir() -> str:
@@ -287,6 +307,91 @@ def coordinated_map(
     return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
 
 
+def _table_bounds(rows: Dataset, table_rows: int) -> list[int]:
+    """The first row of each table of ``rows``, then their count: a table holds at most ``table_rows`` rows and
+    :data:`_TABLE_TEXT_BYTES` bytes of their string columns, or one row that alone holds more."""
+    sizes = np.zeros(len(rows), np.int64)
+    at = 0
+    for batch in rows.with_format("arrow").iter(batch_size=table_rows):
+        for column in batch.columns:
+            if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+                sizes[at : at + batch.num_rows] += pc.binary_length(column).fill_null(0).to_numpy()
+        at += batch.num_rows
+    ends = np.concatenate([[0], np.cumsum(sizes)])
+    bounds = [0]
+    while bounds[-1] < len(rows):
+        start = bounds[-1]
+        fits = int(np.searchsorted(ends, ends[start] + _TABLE_TEXT_BYTES, side="right")) - 1
+        bounds.append(max(start + 1, min(start + table_rows, fits)))
+    return bounds
+
+
+def coordinated_threaded_map(
+    dataset: Dataset,
+    block_fn: Callable[[pa.Table, int, int], pa.Table],
+    desc: str,
+    threads: int,
+    block_rows: int,
+    input_columns: list[str],
+) -> Dataset:
+    """COLLECTIVE: :func:`coordinated_map` of ``block_fn``, every source column removed, over the ``input_columns`` the
+    dataset holds, as Arrow tables (:func:`_table_bounds`) of at most ``threads`` times :data:`_BLOCKS_PER_THREAD`
+    blocks of ``block_rows`` rows, which ``block_fn(table, threads, block_rows)`` encodes on ``threads`` threads of its
+    own that hold no GIL, instead of worker processes. :data:`_TABLES_IN_FLIGHT` threads run the next tables while the
+    map writes the rows of the last."""
+    op_kwargs = {"batched": True, "batch_size": block_rows, "remove_columns": list(dataset.column_names)}
+    cache_file_name = map_cache_file_name("map", block_fn, dataset, desc, op_kwargs)
+    threads = _rank_share(threads) or 1
+    rows = dataset.select_columns([name for name in input_columns if name in dataset.column_names])
+    rows = rows.with_format("arrow")
+    source_format = dataset.format
+
+    def map_into(**operation_kwargs) -> Dataset:
+        bounds = _table_bounds(rows, threads * _BLOCKS_PER_THREAD * block_rows)
+        # The map's rows are table numbers, so it reads no source row in Python.
+        tables = Dataset.from_dict({"table": list(range(len(bounds) - 1))})
+        with ThreadPoolExecutor(_TABLES_IN_FLIGHT) as pool:
+            running: dict[int, Future] = {}
+
+            def submit(table: int) -> None:
+                if table < len(bounds) - 1 and table not in running:
+                    running[table] = pool.submit(
+                        block_fn, rows[bounds[table] : bounds[table + 1]], threads, block_rows
+                    )
+
+            def map_call(calls: pa.Table) -> pa.Table:
+                table = calls.column("table")[0].as_py()
+                for ahead in range(_TABLES_IN_FLIGHT + 1):
+                    submit(table + ahead)
+                return running.pop(table).result()
+
+            mapped = tables.with_format("arrow").map(
+                map_call,
+                batched=True,
+                batch_size=1,
+                remove_columns=["table"],
+                desc=desc,
+                # Named here, as datasets would otherwise hash the callable and the tokenizer it reaches.
+                new_fingerprint=hashlib.md5(cache_file_name.encode()).hexdigest(),
+                **operation_kwargs,
+            )
+        columns = [name for name in source_format["columns"] or () if name in mapped.column_names]
+        return mapped.with_format(
+            source_format["type"],
+            columns=columns or None,
+            output_all_columns=source_format["output_all_columns"],
+            **source_format["format_kwargs"],
+        )
+
+    return coordinated_dataset_operation(
+        map_into,
+        dataset=dataset,
+        operation_name=f"map operation ({desc})",
+        num_proc=None,
+        cache_file_name=cache_file_name,
+    )
+
+
 def coordinated_filter(
     dataset: Dataset | DatasetDict,
     filter_fn: Callable,
@@ -343,9 +448,7 @@ def coordinated_dataset_operation(
     In a main-first block ``ensure_cache_dir``'s barrier would run on the main rank alone, skewing the store joins."""
     cache_dir = ensure_cache_dir()
 
-    # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
-    if _maps_in_workers(num_proc) and not is_fs_load_rank():
-        num_proc = max(1, num_proc // get_local_world_size())
+    num_proc = _rank_share(num_proc)
     # None, not 1: HF still spawns a subprocess at num_proc=1.
     effective_num_proc = num_proc if _maps_in_workers(num_proc) else None
     operation_kwargs = {"num_proc": effective_num_proc, "load_from_cache_file": True}

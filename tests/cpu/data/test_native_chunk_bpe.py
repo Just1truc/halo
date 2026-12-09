@@ -1,21 +1,28 @@
-"""The C encoder of the chunk cache splits ASCII text as ``regex`` does, runs the BPE model as the backend does, cuts
-chunks at the spaces the Python cut takes, and gives the backend's ids; a host it cannot compile on, or a pattern its
-program cannot run, leaves the encoder in Python with the same ids."""
+"""The C encoder of the chunk cache splits text as ``regex`` does, runs the BPE model as the backend does, cuts
+chunks at the spaces the Python cut takes, and gives the backend's ids, from lists and from Arrow columns in several
+threads at once; a host it cannot compile on, or a pattern its program cannot run, leaves the encoder in Python with
+the same ids."""
 
 import itertools
 import logging
 import random
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
+import pyarrow as pa
 import pytest
 import regex
+from datasets import Dataset
 from tokenizers import Regex, Tokenizer, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import chunk_cached_bpe, native_chunk_bpe
 from halo.data.pipeline.chunk_cached_bpe import find_chunk_cached_bpe, int32_ids
 from halo.data.pipeline.native_chunk_bpe import build_native_chunk_bpe
-from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.pipeline.text_rows import build_text_batch_processor, build_text_block_processor
+from halo.data.preprocessed import tokenization
+from halo.data.preprocessed.metadata import PreprocessingConfig
 from tests.common.byte_bpe import TEXT_CASES
 
 # gpt-oss-20b's pre-tokenizer regex (o200k), and the cl100k form Llama 3 and Qwen2 share.
@@ -140,6 +147,7 @@ def _native(tokenizer: PreTrainedTokenizerFast, pattern: str):
         chunk_cached_bpe._BYTE_LEVEL,
         chunk_cached_bpe._WHITESPACE,
         1 << 20,
+        1 << 20,
     )
 
 
@@ -182,8 +190,8 @@ def test_the_program_splits_ascii_text_as_regex_does(pattern):
 
 @pytest.mark.parametrize("pattern", [_O200K, _CL100K], ids=["o200k", "cl100k"])
 def test_the_program_splits_every_assigned_character_as_regex_does(pattern):
-    """A character past ASCII runs in C once learned; the split must then be ``regex``'s around every assigned one,
-    in contexts that reach each branch: letters of either case, marks, digits, apostrophes, spaces and newlines."""
+    """A character past ASCII runs in C once taught; the split must then be ``regex``'s around every assigned one, in
+    contexts that reach each branch: letters of either case, marks, digits, apostrophes, spaces and newlines."""
     native = _native(_trained(_O200K, True), pattern)
     assigned = [
         chr(code)
@@ -200,21 +208,35 @@ def test_the_program_splits_every_assigned_character_as_regex_does(pattern):
             assert native.split(text.encode()) == ends, repr(text)
 
 
-def test_an_unlearned_character_leaves_its_chunk_to_python():
+def test_a_character_is_taught_with_its_block_to_every_clone():
+    """Teaching a character teaches the 256 code points of its block, the unassigned ones as unknown, to the encoder
+    and to clones made before or after."""
     native = _native(_trained(_O200K, True), _O200K)
+    before = native.clone()
     assert native.split("café".encode()) is None
     native.learn("é")
-    assert native.split("café".encode()) == [5]
+    after = native.clone()
+    unassigned = "\u0378"
+    assert unicodedata.category(unassigned) == "Cn"
+    native.learn("ͷ")  # U+0377, the block of U+0378
+    for encoder in (native, before, after):
+        assert encoder.split("café".encode()) == [5]
+        assert encoder.split("çà ÿ".encode()) == [4, 7]
+        assert encoder.split(f"x{unassigned}".encode()) is None
+        assert encoder.split("ŵ".encode()) is None
 
 
 def test_encoding_a_text_teaches_the_encoder_its_characters():
-    """A non-ASCII chunk goes to Python once; its characters are then learned, so a new chunk of them stays in C."""
+    """A chunk with an untaught character goes to Python once; its block is then taught, so a new chunk of it stays in
+    C, while a text with an unassigned character still encodes through the backend."""
     tokenizer = _trained(_O200K, True)
     encoder = find_chunk_cached_bpe(tokenizer)
-    assert not {"ŵ", "ŷ"} & {char for text in chunk_cached_bpe._PROBE_TEXTS for char in text}
-    assert encoder._native.split("ŵŷ".encode()) is None
-    assert encoder.encode(["Cymraeg: ŵ ŷ"]) == _backend_ids(tokenizer, ["Cymraeg: ŵ ŷ"])
-    assert encoder._native.split("ŵŷ".encode()) == [4]
+    probed_blocks = {ord(char) >> 8 for text in chunk_cached_bpe._PROBE_TEXTS for char in text}
+    assert ord("ქ") >> 8 not in probed_blocks
+    assert encoder._native.split("ქართ".encode()) is None
+    texts = ["ენა: ქ ა", "x caf\u0378 y"]
+    assert encoder.encode(texts) == _backend_ids(tokenizer, texts)
+    assert encoder._native.split("ქართ".encode()) == [12]
 
 
 @pytest.mark.parametrize("ignore_merges", [False, True])
@@ -231,6 +253,29 @@ def test_the_c_bpe_runs_the_model_as_the_backend_does(ignore_merges):
     for word in words:
         expected = [token.id for token in model.tokenize(word.decode("latin-1").translate(byte_level))]
         assert native.bpe(word) == expected, word
+
+
+def test_merges_read_on_several_threads_keep_their_ranks():
+    """More merges than one thread of the build reads at a time (``MERGE_GROUP``, 4096), each ranked as the backend
+    ranks it."""
+    rng = random.Random(3)
+    tokens = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {token: id_ for id_, token in enumerate(tokens)}
+    merges = []
+    while len(merges) < 3 * 4096 + 5:
+        left, right = rng.choice(tokens), rng.choice(tokens)
+        if len(left + right) <= 6 and left + right not in vocab:
+            vocab[left + right] = len(vocab)
+            merges.append((left, right))
+            tokens.append(left + right)
+    backend = Tokenizer(models.BPE(vocab, merges))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+    native = _native(PreTrainedTokenizerFast(tokenizer_object=backend), _O200K)
+    byte_of = {char: byte for byte, char in chunk_cached_bpe._BYTE_LEVEL.items()}
+    for _ in range(3000):
+        text = "".join(rng.choices(tokens, k=rng.randint(1, 12)))
+        expected = [token.id for token in backend.model.tokenize(text)]
+        assert native.bpe(bytes(byte_of[char] for char in text)) == expected, text
 
 
 @pytest.mark.parametrize("cache_limit", [1 << 20, 3])
@@ -262,6 +307,73 @@ def test_a_batch_with_more_chunks_for_python_than_one_call_returns_is_halved(mon
     assert encoder._native is not None
     texts = _corpus(40, seed=6)
     assert encoder.encode(texts) == _backend_ids(tokenizer, texts)
+
+
+@pytest.mark.parametrize("shared_limit", [1 << 22, 40])
+@pytest.mark.parametrize("cap, eos", [(None, None), (5, 7), (None, 7), (5, None)])
+@pytest.mark.parametrize("text_type", [pa.string(), pa.large_string()])
+def test_threads_encoding_arrow_columns_give_the_backend_rows(monkeypatch, text_type, cap, eos, shared_limit):
+    """Rows of sliced Arrow columns, nulls, empty texts, added tokens and unassigned characters among them, encoded by
+    several C threads and callers at once on clones of one encoder: each text with ids is a row of the backend's ids,
+    the first ``cap`` kept, then ``eos``, whether C packs the block or Python splices chunks into it first, and
+    whether the threads' shared chunk cache holds them all or fills, leaving the rest to each clone's own."""
+    monkeypatch.setattr(chunk_cached_bpe, "_SHARED_CACHE_LIMIT", shared_limit)
+    tokenizer = _trained(_O200K, False)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<|end|>"]})
+    encoder = find_chunk_cached_bpe(tokenizer)
+    assert encoder._native is not None
+    texts = [*TEXT_CASES, *_corpus(600, seed=7), "x <|end|> y", "caf\u0378 z", "", None, "a　 \nb"]
+    random.Random(8).shuffle(texts)
+    column = pa.array(["head", *texts], text_type).slice(1)
+    parts = [column.slice(start, 150) for start in range(0, len(column), 150)]
+    with ThreadPoolExecutor(3) as pool:  # callers at once, each running blocks of 11 rows on 2 C threads
+        encoded = list(pool.map(lambda part: encoder.encode_column(part, cap, eos, 2, 11), parts))
+    # The parts again as the chunks of one column, which one call runs in blocks across them.
+    encoded.append(encoder.encode_column(pa.chunked_array(parts), cap, eos, 3, 11))
+    rows = [ids[start:end].tobytes() for ids, offsets in encoded for start, end in itertools.pairwise(offsets)]
+    tail = [] if eos is None else [eos]
+    expected = [
+        np.array([*np.frombuffer(ids, np.int32)[:cap], *tail], np.int32).tobytes()
+        for ids in _backend_ids(tokenizer, [text for text in texts if text])
+    ]
+    assert rows == expected * 2
+    assert encoder._free_natives.qsize() <= 6
+    # A null row may still span bytes, which it does not encode.
+    offsets = np.array([0, 2, 6, 8], np.int64 if text_type == pa.large_string() else np.int32)
+    validity = np.packbits([1, 0, 1], bitorder="little")
+    spanning = pa.Array.from_buffers(
+        text_type, 3, [pa.py_buffer(validity), pa.py_buffer(offsets), pa.py_buffer(b"abjunkcd")]
+    )
+    ids, offsets = encoder.encode_column(spanning, None, None, 1, 256)
+    assert [ids[start:end].tobytes() for start, end in itertools.pairwise(offsets)] == _backend_ids(
+        tokenizer, ["ab", "cd"]
+    )
+
+
+def test_a_column_s_characters_are_taught_before_it_encodes(monkeypatch):
+    """The blocks of a column's characters past ASCII are taught before the C call, so none of its chunks goes to
+    Python."""
+    tokenizer = _trained(_O200K, True)
+    encoder = find_chunk_cached_bpe(tokenizer)
+    assert encoder._native.split("ქართ".encode()) is None
+
+    def unexpected(chunk: str) -> bytes:
+        raise AssertionError(f"{chunk!r} went to Python")
+
+    monkeypatch.setattr(encoder, "_chunk_ids", unexpected)
+    texts = ["ენა: ქ ა", "x ქართ y"]
+    ids, offsets = encoder.encode_column(pa.array(texts), None, None, 1, 256)
+    assert [ids[start:end].tobytes() for start, end in itertools.pairwise(offsets)] == _backend_ids(tokenizer, texts)
+    assert encoder._native.split("ქართ".encode()) == [12]
+
+
+def test_an_added_token_changes_the_block_processor_s_cache_identity():
+    """The block processor names its tokenizer by the serialization its encoder was built from, which holds the
+    added tokens, so a tokenizer that only adds one keys apart."""
+    plain, added = _trained(_O200K, True), _trained(_O200K, True)
+    added.add_tokens(["zzqx"])
+    identities = [build_text_block_processor(tokenizer, 64).keywords["encoder"] for tokenizer in (plain, added)]
+    assert None not in identities and identities[0] != identities[1]
 
 
 def test_a_unicode_space_before_a_space_is_no_cut():
@@ -299,6 +411,38 @@ def test_a_pattern_the_program_cannot_run_encodes_in_python():
     assert encoder is not None and encoder._native is None
     texts = _corpus(50, seed=5)
     assert encoder.encode(texts) == _backend_ids(tokenizer, texts)
+
+
+@pytest.mark.parametrize("num_proc", [1, 3])
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_the_threaded_bake_keeps_the_row_paths_rows(tmp_path, monkeypatch, num_proc, pack_sequences):
+    """Where the C encoder serves the tokenizer, the batched raw-text bake runs its blocks in threads, with no worker
+    process, and keeps the per-row path's rows, budgets and types."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tokenizer = _trained(_O200K, False)
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<|end|>"]})
+    tokenizer.eos_token = "<|end|>"
+    texts = [None, "", *TEXT_CASES, *_corpus(150, seed=9), "x <|end|> y", "caf\u0378 z", None, "ab " * 40]
+    source = Dataset.from_dict({"text": texts, "labels": [[999]] * len(texts)})
+    options = {
+        "model_name_or_path": "synthetic",
+        "mode": "text",
+        "max_length": 17,
+        "num_proc": num_proc,
+        "pack_sequences": pack_sequences,
+    }
+    reference = tokenization.tokenize_dataset(source, tokenizer, PreprocessingConfig(**options, text_batch_size=0))
+
+    def no_process_map(*args, **kwargs):
+        raise AssertionError("the C encoder's bake must run its blocks in threads")
+
+    monkeypatch.setattr(tokenization, "coordinated_map", no_process_map)
+    for text_batch_size in (1, 7, 256):
+        config = PreprocessingConfig(**options, text_batch_size=text_batch_size)
+        result = tokenization.tokenize_dataset(source, tokenizer, config)
+        assert result.to_dict() == reference.to_dict()
+        assert result.features == reference.features
+        assert result.format == reference.format
 
 
 def test_the_batch_map_builds_the_encoder_before_its_workers_fork():

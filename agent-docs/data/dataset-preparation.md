@@ -5,7 +5,7 @@
 Only SFT (text and VLM) supports offline pre-processing. DPO, SMPO, GRPO, and Classification use
 different data formats and tokenize during training. The script runs as a single process: launch it with
 plain `python`, since a `torchrun` or `accelerate` launch of several processes exits before the input loads.
-`--num_proc` sets HF `map` workers, not ranks. Its flags are the
+`--num_proc` sets HF `map` workers, not ranks (threads, for the raw-text map the C encoder runs). Its flags are the
 `PreprocessingConfig` fields (`halo/data/preprocessed/metadata.py`) plus the tool's own
 `PrepareDatasetArguments`, spelled like the training YAML keys; a YAML file of them works as the first
 argument, with `--key=value` overrides after it.
@@ -112,19 +112,30 @@ On 20,000 FineWeb-Edu documents with gpt-oss-20b's tokenizer, the encode ran abo
 identical ids.
 
 Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through ctypes by
-`native_chunk_bpe.py`). The batch map builds it in the process that forks its workers, so they inherit it compiled:
-`cc` builds the source into a temporary library while the tokenizer serializes, and the C side parses the model's
-vocabulary and merges from that JSON into its BPE tables. The regex runs in it as a backtracking program compiled from the pattern's stdlib parse, each class a
-one-character `regex` that gives the ASCII characters' masks and, for any other character, a mask Python teaches it.
-In one pass over a batch, the C encoder cuts every text and encodes each chunk it has not seen with the program and the
-BPE model; a chunk holding a character it was never taught, or one the program leaves unsplit, it hands back with its
-place, and Python encodes it as above, inserts its ids and teaches the encoder its characters. A character this
-interpreter leaves unassigned is never taught, so its text still goes to the backend. The program must split every
-ASCII character and every assigned character of the probe texts in a set of contexts as `regex` does, and the encoder
-must still match the backend on the probe texts. A host without a compiler, or a pattern that uses a construct the
-program does not run (a possessive repeat, a lookahead past one character), keeps the Python cache with a one-time
-warning; the ids are the same either way. On the reference row's sample with eight workers, the C encoder cut the
-tokenize stage by more than half, its build included.
+`native_chunk_bpe.py`), and the bake needs no worker process. The encoder is built once: `cc` builds the source into a
+temporary library while the tokenizer serializes, then the C side parses the model's vocabulary and merges from that
+JSON into its BPE tables, and the map's cache key hashes the same JSON. The regex runs in it as a backtracking program
+compiled from the pattern's stdlib parse, each class a one-character `regex` that decides the masks: the ASCII ones at
+build, and those of a block of 256 code points before the first table holding one of them encodes: a first pass of the C
+threads marks the blocks its characters fall in that are not yet taught. The encoder and its clones share the blocks
+taught, a character this interpreter's Unicode tables leave unassigned keeping no mask. The build reads the model's
+merges on every available CPU and ranks them in list order. The map then reads the text column as Arrow tables of
+`--num_proc` times four blocks of `--text_batch_size` rows, a table holding at most 1 GiB of text unless one row alone
+holds more, so its rows' ids stay within the int32 offsets of an Arrow list column (`coordinated_threaded_map` in
+`halo/data/pipeline/coordinated_map.py`). One C call encodes a table's blocks on `--num_proc` threads it starts itself,
+holding no GIL, each thread taking the next block left on a clone of the encoder; the clones share its tables and one
+lock-free cache of chunks and pieces, so a chunk or piece one thread encodes is a hit in every other, and past that
+cache's limit each caches new ones in its own. Two Python threads run the next two tables while the map writes the rows
+of the last, so one table's Python work runs while the other's C threads encode. In one pass over a block, the C encoder
+cuts every text and encodes each chunk it has not seen with the program and the BPE model; a chunk holding a character
+of a block not yet taught or an unassigned one, or one the program leaves unsplit, it hands back with its place, and
+Python encodes it as above, inserts its ids and teaches its blocks, so a text holding an unassigned character still goes
+to the backend. When no chunk of a block goes to Python, the same pass also cuts each text's ids to the `max_length`
+budget, appends the EOS and writes the rows' offsets. The program must split every ASCII character and every assigned
+character of the probe texts in a set of contexts as `regex` does, and the encoder must still match the backend on the
+probe texts. A host without a compiler, or a pattern that uses a construct the program does not run (a possessive
+repeat, a lookahead past one character), keeps the Python cache in worker processes with a one-time warning; the ids are
+the same either way.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
@@ -228,7 +239,7 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--images_field` | `None` | (`--is_vlm`) column holding the row's image(s) for datasets that keep them outside the conversation; merged into the messages like the runtime path. An image column named by nothing is refused |
 | `--min_pixels` / `--max_pixels` | `None` | VLM image pixel bounds; refused without `--is_vlm` and on a processor that does not resize by pixel count (Gemma 4) |
 | `--num_shards` | `1` | `1` writes an unsharded dataset that trains at any data-parallel size. Above `1` see [Sharded loading](#sharded-loading) |
-| `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
+| `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map (threads for the raw-text map the C encoder runs). With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
 | `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust bulk encoder (see above) |
 | `--text_batch_size` | `256` | Raw-text documents per tokenizer call; `0` encodes one document per call. A non-default value is refused in chat or VLM mode. |
 | `--test_size` | `None` | Test split fraction (e.g. `0.01`), cut from `train` at a fixed seed; the split's index files go to `HF_DATASETS_CACHE`, so a read-only input works. Refused when the input already carries a `test`/`validation` split — point `--input` at the train split alone. Without it (and without a `test` or `validation` split in the input) the output is train-only: an unsharded one trains with the first 100 train rows warned in as a placeholder test split, and `--num_shards` above `1` is refused before tokenization, since training rejects a sharded dataset with no test split |

@@ -2,6 +2,7 @@
 rank-stable identity and the render-library versions. The source fold follows bare-name globals only, so a helper
 reached as an attribute or a method drops out of the key and editing it would serve stale rows."""
 
+import contextlib
 import functools
 import hashlib
 import importlib.metadata
@@ -81,7 +82,7 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
-def _backend_content_sig(serialized: str) -> str:
+def backend_content_sig(serialized: str) -> str:
     """md5 of a serialized fast backend less its per-call state. A header of only the version and that state is cut
     off and the rest hashed as serialized, which spares parsing and re-serializing a vocabulary of megabytes; any
     other layout is parsed and hashed without the state."""
@@ -107,7 +108,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            return _backend_content_sig(backend.to_str())
+            return backend_content_sig(backend.to_str())
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
@@ -130,35 +131,36 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     return None
 
 
-def _leaf_tokenizer_identity(val: Any) -> str | None:
-    """Signature for a bare tokenizer, or None. The template hash and special-token ids catch overrides that change
-    baked ids at identical content; the source term is the content hash, not a path a resume repoints."""
+def tokenizer_cache_identity(val: Any, content_sig: str | None = None) -> str | None:
+    """What a map's cache key reads of a bare tokenizer, or None. The template hash and special-token ids catch
+    overrides that change baked ids at identical content; the source term is the content hash, not a path a resume
+    repoints, read from the backend unless ``content_sig`` gives :func:`backend_content_sig` of it already in hand."""
     name_or_path = getattr(val, "name_or_path", None)
     vocab_size = getattr(val, "vocab_size", None)
     if name_or_path is None and vocab_size is None:
         return None
-    try:
-        length = len(val)
-    except TypeError:
-        length = None
+    length = None
+    if content_sig is None:  # the serialization holds the added tokens; counting them rebuilds the whole vocabulary
+        with contextlib.suppress(TypeError):
+            length = len(val)
     specials = ":".join(
         str(getattr(val, attr, None))
         for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
     )
-    source = _tokenizer_content_sig(val) or name_or_path
+    source = content_sig or _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"
 
 
 def _tokenizer_identity(val: Any) -> str | None:
     """Signature for a tokenizer or ``ProcessorMixin``, or None. Any other ``.tokenizer`` holder (a collator) carries
     render knobs this cannot see, so it keys by class name and its knobs belong in ``cache_key_extras``."""
-    leaf = _leaf_tokenizer_identity(val)
+    leaf = tokenizer_cache_identity(val)
     if leaf is not None:
         return leaf
     if not isinstance(val, ProcessorMixin):
         return None
     inner = getattr(val, "tokenizer", None)
-    inner_sig = _leaf_tokenizer_identity(inner) if inner is not None and inner is not val else None
+    inner_sig = tokenizer_cache_identity(inner) if inner is not None and inner is not val else None
     template_sig = _template_sig(getattr(val, "chat_template", None))
     if inner_sig is None and template_sig is None:
         return None
