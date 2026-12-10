@@ -15,19 +15,27 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Nemotron-H's Mamba-2 mixer ran a per-group chunk scan as a sequence of eager PyTorch einsums on every Mamba layer.
-`halo/kernels/mamba_scan.py` is a fused Triton scan — the per-chunk end state, the intra-chunk diagonal and the
-off-diagonal output, each tiled, with a fused adjoint — dispatched from `nemotron_h._document_chunk_scan` and gated by
-`HALO_MAMBA_SCAN`. It drops the eager scan's intermediate tensors and runs its contractions on tensor cores, cutting the
-mixer's forward and backward per layer without touching the rest of the model. The rows, tokens and losses are
-unchanged: the reference kit's loss checks pass at every measured point.
+With `use_reentrant` checkpointing on, every decoder layer's forward runs twice, so Nemotron-H's SFT step spends most
+of its backward recomputing what the first pass already produced. Halo's `RecomputeScope` (already in the base) keeps a
+first-pass output in a budgeted slot and hands it to the recompute, so an op whose backward reads only its inputs never
+recomputes: the dense projections, the fused relu2, the router logits, the MoE dispatch/combine, the Mamba scan and the
+expert grouped GEMM, each behind `HALO_RECOMPUTE_REPLAY`. On top of the replay the mixer runs a fused Triton Mamba-2
+chunk scan and a fused gated RMSNorm in place of the eager einsum chains, the MoE permute writes rows at the transport's
+wire width so DeepEP sends them uncopied, the expert forward and its input gradient run on QuACK's bf16 grouped GEMM,
+four decoder layers share one FSDP2 ZeRO-2 shard group, and each Mamba block trains through a per-block CUDA graph.
+The rows, token IDs, per-rank micro-batch digests and loss are unchanged.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it. Then one line per
-measured point. Filled from compare.py report after the full run of nemotron-3.5-lightning-sft-ep8. -->
+**1.90x** at seq 8k, batch 1: base **7,238** to head **13,761** tokens/s/GPU, 8x H200, seed 42, `ultrachat_200k`
+`train_sft`, gradient checkpointing on, `moe_balancing bias_update`, 3 repeats a side in one interleaved
+`compare.py run` (base `db5cca3f` vs head `2a118a27`), 25 steps measured from step 6. Every kit check passed —
+identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss. Peak 39.6 GiB
+base, 67.9 GiB head.
 
-TBD — the full row has not been run yet.
+- seq 8k, batch 1: base 7,238, head 13,761 (1.90x)
+
+The other sweep points were not measured, so the full-row result block is not complete.
 
 ## How to reproduce
 
@@ -43,11 +51,14 @@ nothing
 
 ## Limits
 
-Numerically faithful but not bit-exact: the fused tiling reorders the fp32 reductions, so Halo's internal
-`the_grouped_body_equals_upstreams` differs by ~6e-3 on the mixer test block's inputs (its scaled `in_proj` drives the
-decay cumsum to ~-6400, where the direct cumsum subtraction loses digits). The kernel only replaces the scan when
-`initial_states is None`, `return_final_states` is False and the row length is a multiple of the chunk size; caching and
-document-packed rows keep the eager body.
+Measured at one point only (seq 8k, batch 1); the other sweep points were not measured. The replay is bit-exact: the EP
+forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The
+fused Mamba scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's
+internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's `d_hidden` is 3.3e-3 from the eager
+body's). The fused scan only replaces the eager body when `initial_states is None`, `return_final_states` is False and
+the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots
+and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and
+falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper.
 
 ## Acknowledgment
 

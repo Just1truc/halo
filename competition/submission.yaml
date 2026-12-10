@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "A fused Triton Mamba-2 chunk scan and a fused gated RMSNorm speed up Nemotron-H's mixer"
+title: "Checkpoint-recompute replay and per-block CUDA graphs make Nemotron-H SFT step time 1.9x faster on H200"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Nemotron-H's Mamba-2 mixer ran a per-group chunk scan as a sequence of eager PyTorch einsums, and its output through a gated RMSNorm as ~9 fp32 passes, on every Mamba layer. halo/kernels/mamba_scan.py is a fused Triton scan (per-chunk end state, intra-chunk diagonal, off-diagonal output) with a fused adjoint, dispatched from nemotron_h._document_chunk_scan and gated by HALO_MAMBA_SCAN; halo/kernels/gated_rmsnorm.py is a fused Triton gated RMSNorm that the family's patch (apply_nemotron_h_patches) installs in place of the eager NemotronHRMSNormGated, gated by HALO_MAMBA_NORM. Both remove the eager bodies' fp32 intermediate tensors and run their contractions on tensor cores, cutting the mixer's forward and backward per layer; the rest of the model is untouched, so the rows, tokens and loss are unchanged."
+description: "With use_reentrant checkpointing on, every decoder layer's forward runs twice, so Nemotron-H's SFT step spends most of its backward recomputing what the first pass already produced. Halo's RecomputeScope (already in the base) keeps a first-pass output in a budgeted slot and hands it to the recompute, so an op whose backward reads only its inputs never recomputes: the dense projections, the fused relu2, the router logits, the MoE dispatch/combine, the Mamba scan and the expert grouped GEMM, each behind HALO_RECOMPUTE_REPLAY. On top of the replay the mixer runs a fused Triton Mamba-2 chunk scan and a fused gated RMSNorm in place of the eager einsum chains, the MoE permute writes rows at the transport's wire width so DeepEP sends them uncopied, the expert forward and its input gradient run on QuACK's bf16 grouped GEMM, four decoder layers share one FSDP2 ZeRO-2 shard group, and each Mamba block trains through a per-block CUDA graph. The rows, token IDs, per-rank micro-batch digests and loss are unchanged."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"  # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 5        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -70,17 +70,17 @@ run:
 result:
   metric: "tokens per second per GPU"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "tokens/s/GPU"
-  baseline: 7258    # headline number WITHOUT your change (base commit, or the base model)
-  value: 9996       # the same WITH it
-  repeats: 1        # how many times you measured each side. At least 3.
+  baseline: 7238    # headline number WITHOUT your change (base commit, or the base model)
+  value: 13761      # the same WITH it
+  repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "ep8 on 8x H200, batch 1, seq 8192, gradient checkpointing on, moe_balancing bias_update, 25 steps measured from step 6; one launch per side (base tree db5cca3f vs head), losses matched to within 0.75% at step 1 and 0.25% after. Base and head ran in separate jobs, so the number is indicative; the interleaved compare.py run (3 repeats, the full point sweep) is pending."
+  conditions: "ep8 on 8x H200, batch 1, seq 8192, gradient checkpointing on, moe_balancing bias_update, seed 42, ultrachat_200k train_sft; one interleaved compare.py run (base db5cca3f vs head 2a118a27), 3 repeats a side, 25 steps measured from step 6. Every kit check passed: identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss. Peak 39.6 GiB base, 67.9 GiB head."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:           # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-    - {label: "seq 8k, batch 1", baseline: 7258, value: 9996}
+    - {label: "seq 8k, batch 1", baseline: 7238, value: 13761}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -159,7 +159,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "The Triton scan is numerically faithful but not bit-exact against upstream: the fused tiling reorders the fp32 reductions, so Halo's internal the_grouped_body_equals_upstreams differs by ~6e-3 on the mixed test block's inputs (its scaled in_proj makes the decay cumsum reach ~-6400). The kernel only replaces the scan when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The fused gated RMSNorm is likewise faithful but not bit-exact (bf16-level: one mixer layer's d_hidden is 3.3e-3 from the eager body's, a reordered grouped sum), and runs only where a gate is passed and the width and row count tile it; else the eager body stays. The reference kit's loss checks pass with both kernels on, at the sft row's 8192x1 point (head vs base within 0.75% at step 1 and 0.25% after) and at the lora row's (within 0.67% from step 2)."
+limitations: "Measured at one point only (seq 8k, batch 1); the other sweep points were not measured, so the result block that needs every point is not complete. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
