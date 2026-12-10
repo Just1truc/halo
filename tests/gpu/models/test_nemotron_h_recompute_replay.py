@@ -87,6 +87,21 @@ def _check_replay_matches_recompute() -> None:
                 raise AssertionError(f"{name}: differs by {gap:.2e} of its largest entry")
 
 
+def _check_cheap_outputs_take_their_share() -> None:
+    """With no share for cheap outputs, the relu2s recompute while every linear still replays."""
+    model = _model()
+    expected = sum(isinstance(module, ReplayedLinear) for module in model.modules())
+    os.environ["HALO_RECOMPUTE_REPLAY_CHEAP_SHARE"] = "0"
+    try:
+        linears, relus = _step(model, replay=True)
+    finally:
+        os.environ.pop("HALO_RECOMPUTE_REPLAY_CHEAP_SHARE")
+    if relus:
+        raise AssertionError(f"the recompute replayed {relus} relu2s with no cheap share")
+    if linears != expected:
+        raise AssertionError(f"the recompute replayed {linears} of {expected} linears with no cheap share")
+
+
 def _check_in_place_edit_refuses() -> None:
     linear = nn.Linear(64, 32, device="cuda")
     apply_replayed_linear(linear)
@@ -119,6 +134,7 @@ def run(ctx):
     checks = {}
     record_check(checks, "projections_take_the_replayed_linear", _check_projections_take_it)
     record_check(checks, "replay_matches_recompute", _check_replay_matches_recompute)
+    record_check(checks, "cheap_outputs_take_their_share", _check_cheap_outputs_take_their_share)
     record_check(checks, "in_place_edit_refuses", _check_in_place_edit_refuses)
     record_check(checks, "weight_grad_needs_no_copy", _check_weight_grad_needs_no_copy)
     log(f"  {sum(checks.values())}/{len(checks)} checks pass")

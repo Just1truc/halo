@@ -21,9 +21,16 @@ def recompute_replay_enabled() -> bool:
     return env_flag("HALO_RECOMPUTE_REPLAY", True)
 
 
-def _replay(owner: object, compute: Callable[[], torch.Tensor], replay: Callable[[torch.Tensor], torch.Tensor]):
+def _replay(
+    owner: object,
+    compute: Callable[[], torch.Tensor],
+    replay: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    cheap: bool = False,
+):
     """``compute()``, except under a training recompute scope: its original no-grad pass keeps the output in
-    ``owner``'s slot while it fits the replay budget, and the recompute hands that output to ``replay``."""
+    ``owner``'s slot while it fits the replay budget (the cheap share of it for a ``cheap`` output), and the recompute
+    hands that output to ``replay``."""
     scope = active_recompute_scope()
     if scope is None or not scope.grad_enabled or not recompute_replay_enabled():
         return compute()
@@ -42,7 +49,7 @@ def _replay(owner: object, compute: Callable[[], torch.Tensor], replay: Callable
     if (
         output.is_cuda
         and not torch.is_grad_enabled()
-        and replay_budget_ok(output.device, output.numel() * output.element_size())
+        and replay_budget_ok(output.device, output.numel() * output.element_size(), cheap=cheap)
     ):
         slot["output"], slot["version"] = output, output._version
     return output
@@ -90,7 +97,10 @@ class ReplayedReluSquared(ReluSquared):
         if not relu_squared_supports(x):
             return super().forward(x)
         return _replay(
-            self, lambda: super(ReplayedReluSquared, self).forward(x), lambda y: relu_squared_of_output(x, y)
+            self,
+            lambda: super(ReplayedReluSquared, self).forward(x),
+            lambda y: relu_squared_of_output(x, y),
+            cheap=True,
         )
 
 
