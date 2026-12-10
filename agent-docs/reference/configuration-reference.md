@@ -145,6 +145,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_MAMBA_SCAN` | on | `0` restores Nemotron-H's eager per-group Mamba chunk scan in place of the Triton scan and its fused adjoint. |
 | `HALO_MAMBA_NORM` | on | `0` restores the eager `NemotronHRMSNormGated` in place of the fused Triton gated RMSNorm of the Mamba mixer. |
 | `HALO_RELU2_KERNEL` | on | `0` restores transformers' eager `ReLUSquaredActivation` in Nemotron-H's routed and shared experts in place of the fused Triton relu2 (bitwise equal, one pass per direction). |
+| `HALO_QUACK_GROUPED_MM` | on | `0` keeps torch's grouped GEMM for the bf16 expert forward and input gradient on Hopper, where QuACK's varlen GEMM otherwise runs them ([Grouped GEMM](../optimization/grouped-gemm.md#quack-on-hopper)). |
 | `HALO_RECOMPUTE_REPLAY` | on | `0` makes the checkpoint recompute rerun the Mamba scan forward, the expert grouped GEMMs and Nemotron-H's dense projections and relu2; on, the first pass keeps their outputs in the checkpoint scope, so the recompute replays them. |
 | `HALO_RECOMPUTE_REPLAY_FRACTION` | `0.45` | The share of the device memory this rank's allocation, with the replay caches, may reach before a cacheable forward op recomputes instead of replaying. |
 | `HALO_RECOMPUTE_REPLAY_CHEAP_SHARE` | `0.5` | The share of the replay budget an output cheap to recompute (Nemotron-H's relu2) may fill, so the caches, which fill in forward order, keep the rest for the GEMM outputs that save more recompute per byte. |

@@ -120,6 +120,10 @@ The bf16 primitive `grouped_mm()` in `halo/kernels/grouped_mm.py`, where `expert
 
 A zero-row gradient takes a fresh `torch.empty` instead of `.contiguous()`: at `M == 0` the copy is a no-op that keeps the `[0, 0]` strides the kernel still validates. EP reaches it whenever a rank is routed zero tokens.
 
+### QuACK on Hopper
+
+On SM90 the bf16 varlen-M products, the expert forward and the input gradient, run QuACK's GEMM (`quack-kernels`, pinned by the images) instead of `F.grouped_mm`, and the weight gradient stays on `F.grouped_mm` (`halo/kernels/grouped_mm.py`, `HALO_QUACK_GROUPED_MM`, default on). On one H200 at Nemotron 3.5 Lightning's per-rank expert shape (295k rows, 16 experts, 2688 × 1856) the forward ran 13% faster and the input gradient 16% faster, with the same bits as `F.grouped_mm` over every group shape tested: odd and empty groups, no rows, LoRA ranks. QuACK's varlen-K weight gradient ran 16% slower there. The call is untuned, as QuACK's autotuner keys on every operand shape and would compile on each new routed row count, while one untuned kernel per layout serves them all (`tests/gpu/kernels/test_grouped_mm_quack.py`). Other GPUs and dtypes keep `F.grouped_mm`.
+
 ### Tile selection
 
 On compute capability 9.x and 10.x, torch's bf16 grouped GEMM runs a CUTLASS kernel per operand layout at one of two tiles (`<pytorch>/aten/src/ATen/native/cuda/GroupMM.cu`); the forward, the input gradient and the weight gradient each have their own kernel. It takes the small tile where the rows per group or the output width is 128 or fewer, and the large one past both. On SM10x those are a 1-SM 128×256 tile and a 2-SM 256×256 one, on SM90 a ping-pong 64×128 and a cooperative 128×256.

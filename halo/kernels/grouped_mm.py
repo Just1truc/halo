@@ -1,11 +1,14 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
-rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
+rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires. On Hopper the
+bf16 forward and input gradient run QuACK's varlen GEMM, which is faster there and gives the same bits."""
+
+import functools
 
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.env import env_float
+from halo.env import env_flag, env_float
 
 # The share of the device's memory a rank's allocation, with the checkpoint-replay caches, may reach before a cacheable
 # forward op recomputes instead of replaying. Shared by every replay cache.
@@ -37,6 +40,41 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 GROUPED_MM_SMALL_TILE_DIM = 128
 
 
+# Where QuACK's untuned varlen-M GEMM ran the expert forward and input gradient faster than torch's bf16 grouped GEMM
+# with identical bits (H200: -13 to -16% at 295k rows). Its varlen-K weight gradient was slower there, so it stays.
+_QUACK_GROUPED_CAPABILITIES = frozenset({(9, 0)})
+
+
+@functools.cache
+def _quack_gemm(capability: tuple[int, int]):
+    """QuACK's ``gemm`` where it serves the grouped product on ``capability`` (``HALO_QUACK_GROUPED_MM``, default on),
+    else ``None``. Untuned only: its autotuner keys on every operand shape and would compile mid-run on each new routed
+    row count, while one untuned kernel serves every count."""
+    if capability not in _QUACK_GROUPED_CAPABILITIES or not env_flag("HALO_QUACK_GROUPED_MM", True):
+        return None
+    try:
+        from quack.gemm_interface import gemm  # noqa: PLC0415 — optional dependency, pinned by the images
+    except ImportError:
+        return None
+    return functools.partial(gemm, tuned=False)
+
+
+def _grouped_matmul(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor:
+    """``F.grouped_mm(mat_a, mat_b, offs=offs)``; a bf16 varlen-M product (rows of ``mat_a`` grouped by the int32 ends
+    ``offs``, one ``mat_b`` slice per group) runs QuACK's GEMM where :func:`_quack_gemm` offers it."""
+    if (
+        offs is not None
+        and mat_a.is_cuda
+        and mat_a.ndim == 2
+        and mat_b.ndim == 3
+        and mat_a.dtype == mat_b.dtype == torch.bfloat16
+    ):
+        gemm = _quack_gemm(torch.cuda.get_device_capability(mat_a.device))
+        if gemm is not None:
+            return gemm(mat_a, mat_b, cu_seqlens_m=F.pad(offs, (1, 0)))
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
+
+
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
     """``grad_output`` and the operands must already share a dtype, as mixed-dtype ``grouped_mm`` raises."""
     if any(s == 0 for s in grad_output.stride()):
@@ -46,7 +84,7 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+    grad_a = _grouped_matmul(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
     grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
 
@@ -60,7 +98,7 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs) if cached is None else cached
+        return _grouped_matmul(mat_a, mat_b, offs) if cached is None else cached
 
     @staticmethod
     def backward(ctx, grad_output):
