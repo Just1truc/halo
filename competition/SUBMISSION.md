@@ -33,9 +33,11 @@ The rows, token IDs, per-rank micro-batch digests and loss are unchanged.
 identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss. Peak 39.6 GiB
 base, 67.9 GiB head.
 
+- seq 1k, batch 1: base 2,239, head 3,642 (1.63x)
+- seq 2k, batch 1: base 4,490, head 7,342 (1.64x)
 - seq 8k, batch 1: base 7,238, head 13,761 (1.90x)
 
-The other sweep points were not measured, so the full-row result block is not complete.
+The batch-max points and the remaining sequence lengths were not measured, so the full-row result block is not complete.
 
 ## How to reproduce
 
@@ -51,7 +53,8 @@ nothing
 
 ## Limits
 
-Measured at one point only (seq 8k, batch 1); the other sweep points were not measured. The replay is bit-exact: the EP
+Measured at seq 1k, 2k and 8k, batch 1 only; the batch-max points and the remaining sequence lengths were not
+measured. The replay is bit-exact: the EP
 forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The
 fused Mamba scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's
 internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's `d_hidden` is 3.3e-3 from the eager

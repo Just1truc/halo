@@ -74,12 +74,14 @@ result:
   value: 13761      # the same WITH it
   repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "ep8 on 8x H200, batch 1, seq 8192, gradient checkpointing on, moe_balancing bias_update, seed 42, ultrachat_200k train_sft; one interleaved compare.py run (base db5cca3f vs head 2a118a27), 3 repeats a side, 25 steps measured from step 6. Every kit check passed: identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss. Peak 39.6 GiB base, 67.9 GiB head."
+  conditions: "ep8 on 8x H200, batch 1, gradient checkpointing on, moe_balancing bias_update, seed 42, ultrachat_200k train_sft; interleaved compare.py runs (base db5cca3f vs head 2a118a27), 3 repeats a side, 25 steps measured from step 6. Measured at seq 1k, 2k and 8k, all batch 1 (1.627x, 1.635x, 1.901x). At 8k every kit check passed: identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss; the digests are identical and both losses are in band at 1k and 2k too. Peak 39.6 GiB base, 67.9 GiB head at 8k."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:           # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+    - {label: "seq 1k, batch 1", baseline: 2239, value: 3642}
+    - {label: "seq 2k, batch 1", baseline: 4490, value: 7342}
     - {label: "seq 8k, batch 1", baseline: 7238, value: 13761}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -159,7 +161,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Measured at one point only (seq 8k, batch 1); the other sweep points were not measured, so the result block that needs every point is not complete. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
+limitations: "Measured at seq 1k, 2k and 8k, batch 1 only; the batch-max points and the other sequence lengths were not measured, so the result block that needs every point is not complete. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
