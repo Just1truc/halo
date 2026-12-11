@@ -1,7 +1,7 @@
 """Toolkit patches for OVH AI's Olala (``model_type: olala``), a Mamba-3 hybrid MoE. The remote modeling file falls back
 to a per-expert Python loop for the MoE expert FFN and to a pure-torch Mamba-3 chunk scan when ``scattermoe`` and
 ``mamba_ssm`` are absent, which Halo's images are: the loop becomes a grouped-GEMM path on Halo's sync-free histogram,
-and the scan is compiled. Idempotent."""
+and the scan is compiled. Set ``HALO_OLALA_PATCHES=0`` to leave both remote fallbacks in place. Idempotent."""
 
 from __future__ import annotations
 
@@ -12,11 +12,13 @@ from types import ModuleType
 import torch
 import torch.nn.functional as F
 
+from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 from halo.model_loading.remote_code import register_remote_class_hook
 
 logger = logging.getLogger(__name__)
 
+_ENABLED = "HALO_OLALA_PATCHES"
 _PATCHED = "_halo_grouped_experts"
 _FORWARD_PARAMETERS = ("self", "x", "expert_p", "expert_idxs")
 
@@ -47,9 +49,21 @@ def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs:
     return out.to(x.dtype).view(*shape[:-1], x.shape[-1])
 
 
+def _patch_scan(module: ModuleType) -> None:
+    """Compile the remote pure-torch Mamba-3 scan, which the wrapper runs when ``mamba_ssm``'s chunk kernel is absent.
+    Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse; ``mamba_ssm``'s own kernel,
+    when it imported, is never touched."""
+    if getattr(module, "_mamba3_mimo", "missing") is None and hasattr(module, "_mamba3_mimo_torch"):
+        module._mamba3_mimo = torch.compile(module._mamba3_mimo_torch, dynamic=False)
+        logger.info("Olala: the Mamba-3 chunk scan the remote file falls back to is compiled")
+
+
 def _patch_moe_experts(module: ModuleType) -> None:
     """Replace ``TorchMoEMLP.forward`` on the remote module that defines it, refusing one whose signature moved, and
-    compile the Mamba-3 fallback its wrapper would otherwise run. A module already patched is left alone."""
+    compile the Mamba-3 fallback scan. A module already patched is left alone, and ``HALO_OLALA_PATCHES=0`` leaves the
+    remote fallbacks untouched."""
+    if not env_flag(_ENABLED, True):
+        return
     patch_experts = getattr(module, "TorchMoEMLP", None)
     if patch_experts is not None and not getattr(patch_experts, _PATCHED, False):
         parameters = tuple(inspect.signature(patch_experts.forward).parameters)
@@ -61,11 +75,7 @@ def _patch_moe_experts(module: ModuleType) -> None:
         patch_experts.forward = _grouped_experts
         setattr(patch_experts, _PATCHED, True)
         logger.info("Olala: grouped-GEMM MoE experts take the per-expert fallback loop's place")
-    # The wrapper picks mamba_ssm's kernel when it imported; only the torch reference it falls back to is compiled, so
-    # the real kernel is never shadowed. dynamo still guards the file's own signature and checks for us.
-    if getattr(module, "_mamba3_mimo", "missing") is None and hasattr(module, "_mamba3_mimo_torch"):
-        module._mamba3_mimo = torch.compile(module._mamba3_mimo_torch, dynamic=False)
-        logger.info("Olala: the Mamba-3 chunk scan the remote file falls back to is compiled")
+    _patch_scan(module)
 
 
 def apply_olala_patches() -> None:
