@@ -1,0 +1,8 @@
+# One measured point of the Olala SFT step-time benchmark: OVH AI's Mamba-3 hybrid MoE at a single sequence length and
+# batch, base commit and submission in turn. The point named in competition/submission.yaml is the one below.
+# Run: bash competition/olala/run.sh
+model_name_or_path: OVHaiLLM/Olala-v1.0-mini-7A1B
+seq: 4096
+batch: 1
+steps: 5
+seed: 0
