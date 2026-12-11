@@ -55,7 +55,9 @@ Needs 8 GPUs (the row's ep8 layout), on one node; measured on H200. One launch i
 
 ## What it builds on
 
-nothing
+`quack-kernels`, the grouped-GEMM library Halo already pins in both images — the expert forward and its input
+gradient run on it (the expert weight gradient stays on `F.grouped_mm`, where QuACK measured slower). The fused
+scan, the gated RMSNorm, the replay, the graphs, the FSDP2 layer grouping and the wire-width permute are ours.
 
 ## Limits
 

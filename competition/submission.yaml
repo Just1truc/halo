@@ -212,7 +212,7 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["quack-kernels (the grouped-GEMM kernel library Halo pins in both images; the expert forward and its input gradient run on it, the weight gradient stays on F.grouped_mm)"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
@@ -222,7 +222,7 @@ artifacts: ["competition/evidence/sweep_full_result.json", "competition/evidence
 agents:
   - {name: "Claude Code", model: "claude-opus-5-5"}
   - {name: "opencode", model: "deepseek/deepseek-v4.1-flash"}
-notes: "The kit's own record of the 11-point sweep is committed at competition/evidence/sweep_full_result.json with its run log; the Modal harness that ran it is at competition/evidence/modal_sweep.py. One main row is declared for the gain."
+notes: "Methods first pushed to the private repo, for the uniqueness log: the Mamba-scan checkpoint replay (b62129ad), the shared replay switch and budget plus the expert grouped-GEMM replay (b463e8e6), the MoE permute at the transport's wire width with an uncopied DeepEP send (69e79ca3), the ReplayedLinear dense-projection replay (ee84bb5e), the fused relu2 and router-logit replay (377d042f), per-block CUDA graphs on the Mamba blocks (a6629dfb), four decoder layers per FSDP2 ZeRO-2 shard group (950cc226), and QuACK for the Hopper expert forward and input gradient (2a118a27). Reused library: quack-kernels. The kit's own 11-point record is committed at competition/evidence/sweep_full_result.json with its run log; the Modal harness is at competition/evidence/modal_sweep.py."
 limitations: "All of the reference row's points were measured. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper. The replay and the graphs trade memory for step time: peak allocated rises from 39.6 to 67.9 GiB at 8k/batch 1, and reaches 112.2 GiB at the row's 49,152-token cap, inside H200's 141 GB."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
