@@ -1,6 +1,6 @@
 """Toolkit patches for OVH AI's Olala (``model_type: olala``), a Mamba-3 hybrid MoE. The remote modeling file falls back
 to a per-expert Python loop for the MoE expert FFN when ``scattermoe`` is absent, which Halo's images are: the loop
-becomes a grouped-GEMM path with the same math and no host read. Idempotent."""
+becomes a grouped-GEMM path with the same math, Halo's sync-free histogram replacing its host read. Idempotent."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from types import ModuleType
 import torch
 import torch.nn.functional as F
 
+from halo.kernels.histogram import sync_free_bincount
 from halo.model_loading.remote_code import register_remote_class_hook
 
 logger = logging.getLogger(__name__)
@@ -26,16 +27,17 @@ def _relu_squared(hidden: torch.Tensor) -> torch.Tensor:
 
 def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs: torch.Tensor) -> torch.Tensor:
     """``y[t] = sum_k p[t, k] * W_out[e] @ act(W_in[e] @ x[t])`` with ``e = idx[t, k]``, as ``TorchMoEMLP`` computes it:
-    rows sorted by expert, one grouped GEMM per projection, and one weighted scatter-add into fp32. The loop and the
-    ``bincount(...).tolist()`` host read go away, so the layer no longer syncs."""
+    rows sorted by expert, one grouped GEMM per projection, and one weighted scatter-add into fp32. The loop and its
+    ``bincount(...).tolist()`` host read are gone, so the layer no longer syncs on its expert counts."""
     shape = x.shape
     x = x.reshape(-1, shape[-1])
     top_k = expert_idxs.shape[-1]
-    flat = expert_idxs.reshape(-1).to(torch.int64)
+    flat = expert_idxs.reshape(-1).long()
     order = torch.argsort(flat, stable=True)
     token_of = order // top_k
     gate = expert_p.reshape(-1)[order].float()
-    offs = torch.cumsum(torch.bincount(flat, minlength=self.num_experts), 0).to(torch.int32)
+    counts = sync_free_bincount(flat, self.num_experts, dtype=torch.int64)
+    offs = torch.cumsum(counts, 0).to(torch.int32)
     activation = self.activation or _relu_squared
     hidden = activation(F.grouped_mm(x[token_of], self.experts.weight.transpose(1, 2).to(x.dtype), offs=offs))
     routed = F.grouped_mm(hidden, self.output_experts.weight.transpose(1, 2).to(x.dtype), offs=offs)
@@ -58,7 +60,7 @@ def _patch_moe_experts(module: ModuleType) -> None:
         )
     cls.forward = _grouped_experts
     setattr(cls, _PATCHED, True)
-    logger.info("Olala: grouped-GEMM MoE experts take the fallback's per-expert loop's place")
+    logger.info("Olala: grouped-GEMM MoE experts take the per-expert fallback loop's place")
 
 
 def apply_olala_patches() -> None:
