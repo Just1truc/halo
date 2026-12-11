@@ -43,6 +43,7 @@ from halo.models.attention.selection import (
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.olala import apply_olala_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -191,6 +192,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
+    # Else the remote file falls back to a per-expert MoE loop for the expert FFN: a host read per layer, and
+    # ~60k elementwise launches a step, where Halo's grouped-GEMM path is the same math without either.
+    if model_type_matches(model_config, "olala"):
+        apply_olala_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()

@@ -1,0 +1,66 @@
+"""Toolkit patches for OVH AI's Olala (``model_type: olala``), a Mamba-3 hybrid MoE. The remote modeling file falls back
+to a per-expert Python loop for the MoE expert FFN when ``scattermoe`` is absent, which Halo's images are: the loop
+becomes a grouped-GEMM path with the same math and no host read. Idempotent."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+from types import ModuleType
+
+import torch
+import torch.nn.functional as F
+
+from halo.model_loading.remote_code import register_remote_class_hook
+
+logger = logging.getLogger(__name__)
+
+_PATCHED = "_halo_grouped_experts"
+_FORWARD_PARAMETERS = ("self", "x", "expert_p", "expert_idxs")
+
+
+def _relu_squared(hidden: torch.Tensor) -> torch.Tensor:
+    """Olala's expert activation, the lambda the remote file passes to ``TorchMoEMLP``."""
+    return F.relu(hidden).square()
+
+
+def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs: torch.Tensor) -> torch.Tensor:
+    """``y[t] = sum_k p[t, k] * W_out[e] @ act(W_in[e] @ x[t])`` with ``e = idx[t, k]``, as ``TorchMoEMLP`` computes it:
+    rows sorted by expert, one grouped GEMM per projection, and one weighted scatter-add into fp32. The loop and the
+    ``bincount(...).tolist()`` host read go away, so the layer no longer syncs."""
+    shape = x.shape
+    x = x.reshape(-1, shape[-1])
+    top_k = expert_idxs.shape[-1]
+    flat = expert_idxs.reshape(-1).to(torch.int64)
+    order = torch.argsort(flat, stable=True)
+    token_of = order // top_k
+    gate = expert_p.reshape(-1)[order].float()
+    offs = torch.cumsum(torch.bincount(flat, minlength=self.num_experts), 0).to(torch.int32)
+    activation = self.activation or _relu_squared
+    hidden = activation(F.grouped_mm(x[token_of], self.experts.weight.transpose(1, 2).to(x.dtype), offs=offs))
+    routed = F.grouped_mm(hidden, self.output_experts.weight.transpose(1, 2).to(x.dtype), offs=offs)
+    out = torch.zeros(x.shape[0], x.shape[-1], device=x.device, dtype=torch.float32)
+    out.index_add_(0, token_of, routed.float() * gate[:, None])
+    return out.to(x.dtype).view(*shape[:-1], x.shape[-1])
+
+
+def _patch_moe_experts(module: ModuleType) -> None:
+    """Replace ``TorchMoEMLP.forward`` on the remote module that defines it, refusing one whose signature moved. A
+    module without the class, or one already patched, is left alone."""
+    cls = getattr(module, "TorchMoEMLP", None)
+    if cls is None or getattr(cls, _PATCHED, False):
+        return
+    parameters = tuple(inspect.signature(cls.forward).parameters)
+    if parameters[: len(_FORWARD_PARAMETERS)] != _FORWARD_PARAMETERS:
+        raise RuntimeError(
+            f"Olala's TorchMoEMLP.forward takes {parameters}, not {_FORWARD_PARAMETERS}: the remote modeling file moved, "
+            f"so the grouped-GEMM expert path cannot take its place"
+        )
+    cls.forward = _grouped_experts
+    setattr(cls, _PATCHED, True)
+    logger.info("Olala: grouped-GEMM MoE experts take the fallback's per-expert loop's place")
+
+
+def apply_olala_patches() -> None:
+    """Idempotent: register the remote-module hook that patches the MoE expert FFN."""
+    register_remote_class_hook(_patch_moe_experts)
