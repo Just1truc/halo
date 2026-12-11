@@ -27,17 +27,23 @@ The rows, token IDs, per-rank micro-batch digests and loss are unchanged.
 
 ## Result
 
-**1.90x** at seq 8k, batch 1: base **7,238** to head **13,761** tokens/s/GPU, 8x H200, seed 42, `ultrachat_200k`
-`train_sft`, gradient checkpointing on, `moe_balancing bias_update`, 3 repeats a side in one interleaved
-`compare.py run` (base `db5cca3f` vs head `2a118a27`), 25 steps measured from step 6. Every kit check passed —
-identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss. Peak 39.6 GiB
-base, 67.9 GiB head.
+**1.79x** over the reference row's 11 points (geometric mean): base **6,600.1** to head **11,818.3** tokens/s/GPU,
+on 8x H200, seed 42, `ultrachat_200k` `train_sft`, gradient checkpointing on, `moe_balancing bias_update`, 3
+interleaved repeats a side with one discarded warm-up launch per side, 25 steps, base `db5cca3f` vs head
+`2a118a27`. Every kit check passed on every repeat — finite_loss, batch_digests, order, data, step1_loss,
+loss_band, loss_mean. Not measured: none.
 
-- seq 1k, batch 1: base 2,239, head 3,642 (1.63x)
-- seq 2k, batch 1: base 4,490, head 7,342 (1.64x)
-- seq 8k, batch 1: base 7,238, head 13,761 (1.90x)
-
-The batch-max points and the remaining sequence lengths were not measured, so the full-row result block is not complete.
+- seq 1k, batch 1: base 2,592.4, head 4,059.4 (1.57x)
+- seq 1k, largest batch that fits (32): base 8,119.9, head 15,111.5 (1.86x)
+- seq 2k, batch 1: base 4,832.1, head 7,815.1 (1.62x)
+- seq 2k, largest batch that fits (20): base 8,169.3, head 15,071.8 (1.84x)
+- seq 4k, batch 1: base 6,429.7, head 11,834.0 (1.84x)
+- seq 4k, largest batch that fits (11): base 8,118.7, head 14,923.1 (1.84x)
+- seq 8k, batch 1: base 7,268.0, head 13,896.8 (1.91x)
+- seq 8k, largest batch that fits (6): base 7,931.0, head 14,405.6 (1.82x)
+- seq 16k, batch 1: base 7,479.1, head 13,842.4 (1.85x)
+- seq 16k, largest batch that fits (3): base 7,643.7, head 13,838.6 (1.81x)
+- seq 32k, batch 1: base 7,243.0, head 12,837.5 (1.77x)
 
 ## How to reproduce
 
@@ -53,8 +59,7 @@ nothing
 
 ## Limits
 
-Measured at seq 1k, 2k and 8k, batch 1 only; the batch-max points and the remaining sequence lengths were not
-measured. The replay is bit-exact: the EP
+All of the reference row's points were measured. The replay is bit-exact: the EP
 forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The
 fused Mamba scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's
 internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's `d_hidden` is 3.3e-3 from the eager

@@ -68,21 +68,81 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "tokens per second per GPU"  # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "tokens/s/GPU"
-  baseline: 7238    # headline number WITHOUT your change (base commit, or the base model)
-  value: 13761      # the same WITH it
-  repeats: 3        # how many times you measured each side. At least 3.
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
   seed: 42
-  conditions: "ep8 on 8x H200, batch 1, gradient checkpointing on, moe_balancing bias_update, seed 42, ultrachat_200k train_sft; interleaved compare.py runs (base db5cca3f vs head 2a118a27), 3 repeats a side, 25 steps measured from step 6. Measured at seq 1k, 2k and 8k, all batch 1 (1.627x, 1.635x, 1.901x). At 8k every kit check passed: identical per-rank micro-batch digests, step-1 loss within 1%, the loss series within band, finite loss; the digests are identical and both losses are in band at 1k and 2k too. Peak 39.6 GiB base, 67.9 GiB head at 8k."
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points:           # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-    - {label: "seq 1k, batch 1", baseline: 2239, value: 3642}
-    - {label: "seq 2k, batch 1", baseline: 4490, value: 7342}
-    - {label: "seq 8k, batch 1", baseline: 7238, value: 13761}
+  baseline: 6600.1
+  value: 11818.3
+  conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.7906 (+79.06%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 36.0/43.8; seq 1k, largest batch that fits (32) 71.9/95.4; seq 2k, batch 1 36.0/46.8;
+    seq 2k, largest batch that fits (20) 82.6/104.6; seq 4k, batch 1 36.4/56.5; seq 4k, largest batch that fits (11) 88.0/107.3;
+    seq 8k, batch 1 39.6/67.9; seq 8k, largest batch that fits (6) 93.4/112.2; seq 16k, batch 1 50.3/77.0; seq 16k, largest
+    batch that fits (3) 93.5/112.2; seq 32k, batch 1 72.0/95.6; seq 32k, largest batch that fits (1) 72.0/95.6. Median seconds
+    from launch to the end of step 1, base/head: seq 1k, batch 1 104.4/106.0; seq 1k, largest batch that fits (32) 105.7/131.6;
+    seq 2k, batch 1 106.4/105.6; seq 2k, largest batch that fits (20) 118.2/109.0; seq 4k, batch 1 110.8/110.7; seq 4k, largest
+    batch that fits (11) 116.6/112.3; seq 8k, batch 1 111.5/106.5; seq 8k, largest batch that fits (6) 132.0/115.0; seq 16k,
+    batch 1 107.9/118.5; seq 16k, largest batch that fits (3) 134.3/106.7; seq 32k, batch 1 106.3/110.1; seq 32k, largest
+    batch that fits (1) 106.3/110.1. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch
+    1 106.1/108.8; seq 1k, largest batch that fits (32) 121.8/141.5; seq 2k, batch 1 108.2/108.9; seq 2k, largest batch that
+    fits (20) 138.2/121.3; seq 4k, batch 1 113.4/114.8; seq 4k, largest batch that fits (11) 138.8/126.2; seq 8k, batch 1
+    116.1/110.9; seq 8k, largest batch that fits (6) 156.7/130.4; seq 16k, batch 1 116.7/124.7; seq 16k, largest batch that
+    fits (3) 160.0/122.2; seq 32k, batch 1 124.3/121.5; seq 32k, largest batch that fits (1) 124.3/121.5. Step-1 gradient
+    norm, the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.7;
+    seq 1k, largest batch that fits (32) 10.4 (10.4 to 10.4)/10.4; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest
+    batch that fits (20) 9.8 (9.8 to 9.8)/9.8; seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11)
+    9.4 (9.4 to 9.4)/9.4; seq 8k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 8k, largest batch that fits (6) 9.4 (9.4 to 9.4)/9.4;
+    seq 16k, batch 1 9.4 (9.4 to 9.4)/9.4; seq 16k, largest batch that fits (3) 9.2 (9.2 to 9.2)/9.3; seq 32k, batch 1 9.2
+    (9.2 to 9.2)/9.2; seq 32k, largest batch that fits (1) 9.2 (9.2 to 9.2)/9.2. The update record, printed and not judged:
+    the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
+    steps matched the first base repeat''s: seq 1k, batch 1 378/378, as the first base repeat; seq 1k, largest batch that
+    fits (32) 378/378, as the first base repeat; seq 2k, batch 1 378/378, as the first base repeat; seq 2k, largest batch
+    that fits (20) 378/378, as the first base repeat; seq 4k, batch 1 378/378, as the first base repeat; seq 4k, largest batch
+    that fits (11) 378/378, as the first base repeat; seq 8k, batch 1 378/378, as the first base repeat; seq 8k, largest batch
+    that fits (6) 378/378, as the first base repeat; seq 16k, batch 1 378/378, as the first base repeat; seq 16k, largest
+    batch that fits (3) 378/378, as the first base repeat; seq 32k, batch 1 378/378, as the first base repeat; seq 32k, largest
+    batch that fits (1) 378/378, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2592.4
+    value: 4059.4
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 8119.9
+    value: 15111.5
+  - label: seq 2k, batch 1
+    baseline: 4832.1
+    value: 7815.1
+  - label: seq 2k, largest batch that fits (20)
+    baseline: 8169.3
+    value: 15071.8
+  - label: seq 4k, batch 1
+    baseline: 6429.7
+    value: 11834.0
+  - label: seq 4k, largest batch that fits (11)
+    baseline: 8118.7
+    value: 14923.1
+  - label: seq 8k, batch 1
+    baseline: 7268.0
+    value: 13896.8
+  - label: seq 8k, largest batch that fits (6)
+    baseline: 7931.0
+    value: 14405.6
+  - label: seq 16k, batch 1
+    baseline: 7479.1
+    value: 13842.4
+  - label: seq 16k, largest batch that fits (3)
+    baseline: 7643.7
+    value: 13838.6
+  - label: seq 32k, batch 1
+    baseline: 7243.0
+    value: 12837.5
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 7243.0
+    value: 12837.5
+
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -161,7 +221,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
-limitations: "Measured at seq 1k, 2k and 8k, batch 1 only; the batch-max points and the other sequence lengths were not measured, so the result block that needs every point is not complete. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
+limitations: "All of the reference row's points were measured. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
