@@ -218,7 +218,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/evidence/sweep_full_result.json", "competition/evidence/sweep_full_run.log"]       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: "All of the reference row's points were measured. The replay is bit-exact: the EP forward, backward and gradients match the base commit bit for bit under `make verify-ep BASE=db5cca3f` (cpu tier). The fused Mamba-2 scan and fused gated RMSNorm reorder fp32 reductions, so they are faithful but not bit-exact (the scan's internal grouped body differs by ~6e-3 on a scaled test block; one mixer layer's d_hidden is 3.3e-3 from the eager body's). The fused scan only replaces the eager body when initial_states is None, return_final_states is False and the row length is a multiple of the chunk size; caching and document-packed rows keep the eager body. The replay's slots and the CUDA graphs raise peak memory (39.6 to 67.9 GiB at 8k/batch 1). The CUDA-graph path covers the Mamba blocks and falls back to eager for a shape it cannot hold. The QuACK grouped GEMM runs on Hopper."
