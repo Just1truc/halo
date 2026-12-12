@@ -56,7 +56,7 @@ def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs:
     w_out = self.output_experts.weight.transpose(1, 2).to(x.dtype)
     rows = x[token_of]
     widest = int(counts.max())
-    if widest > _MAX_PADDED_ROWS or torch.utils.checkpoint.is_checkpointing():
+    if widest > _MAX_PADDED_ROWS or getattr(self, "gradient_checkpointing", False):
         offs = torch.cumsum(counts, 0).to(torch.int32)
         hidden = activation(F.grouped_mm(rows, w_in, offs=offs))
         routed = F.grouped_mm(hidden, w_out, offs=offs)
