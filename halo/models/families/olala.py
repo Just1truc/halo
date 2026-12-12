@@ -14,7 +14,7 @@ from types import ModuleType
 import torch
 import torch.nn.functional as F
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.kernels.histogram import sync_free_bincount
 from halo.model_loading.remote_code import register_remote_class_hook
 
@@ -158,13 +158,16 @@ def _patch_packed_cu_seqlens(module: ModuleType) -> None:
 
 def _patch_scan(module: ModuleType) -> None:
     """Compile the remote pure-torch Mamba-3 scan, which the wrapper runs when ``mamba_ssm``'s chunk kernel is absent.
-    Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse. A ``cu_seqlens`` that holds a
-    single ``[0, S]`` segment (a dense batch-1 row) is dropped before the call, since reading its bounds back with
-    ``tolist`` would be a device sync inside the graph; the segment loop is equivalent without it. ``mamba_ssm``'s own
-    kernel, when it imported, is never touched."""
+    Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse. ``HALO_OLALA_CHUNK`` sets the
+    chunk length the loop steps by: a longer chunk is fewer, larger einsums, trading intra-chunk work for launch count.
+    A ``cu_seqlens`` that holds a single ``[0, S]`` segment (a dense batch-1 row) is dropped before the call, since
+    reading its bounds back with ``tolist`` would be a device sync inside the graph. ``mamba_ssm``'s own kernel, when it
+    imported, is never touched."""
     reference = getattr(module, "_mamba3_mimo_torch", None)
     if getattr(module, "_mamba3_mimo", "missing") is not None or reference is None:
         return
+    block = env_int("HALO_OLALA_CHUNK", 256)
+    segment = module._mamba3_mimo_torch_segment if block != 64 else None
 
     def scan(*args, **kwargs):
         cu_seqlens = kwargs.get("cu_seqlens")
@@ -172,8 +175,15 @@ def _patch_scan(module: ModuleType) -> None:
             kwargs = {key: value for key, value in kwargs.items() if key != "cu_seqlens"}
         return reference(*args, **kwargs)
 
+    if segment is not None:
+
+        def chunked(*args, **kwargs):
+            kwargs.setdefault("block", block)
+            return segment(*args, **kwargs)
+
+        module._mamba3_mimo_torch_segment = chunked
     module._mamba3_mimo = torch.compile(scan, dynamic=False)
-    logger.info("Olala: the Mamba-3 chunk scan is compiled with no cu_seqlens host read")
+    logger.info(f"Olala: the Mamba-3 chunk scan is compiled at chunk length {block} with no cu_seqlens host read")
 
 
 def _patch_moe_experts(module: ModuleType) -> None:
