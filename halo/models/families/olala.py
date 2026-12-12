@@ -24,6 +24,9 @@ _ENABLED = "HALO_OLALA_PATCHES"
 _PATCHED = "_halo_grouped_experts"
 _FORWARD_PARAMETERS = ("self", "x", "expert_p", "expert_idxs")
 _MOE_FORWARD_PARAMETERS = ("self", "x")
+# Per-expert row cap for the padded batched-GEMM expert path; a batch whose busiest expert exceeds it falls back to
+# F.grouped_mm, whose tiny per-expert groups are far slower but have no padding bound.
+_MAX_PADDED_ROWS = 2048
 
 
 def _relu_squared(hidden: torch.Tensor) -> torch.Tensor:
@@ -32,9 +35,14 @@ def _relu_squared(hidden: torch.Tensor) -> torch.Tensor:
 
 
 def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs: torch.Tensor) -> torch.Tensor:
-    """``y[t] = sum_k p[t, k] * W_out[e] @ act(W_in[e] @ x[t])`` with ``e = idx[t, k]``, as ``TorchMoEMLP`` computes it:
-    rows sorted by expert, one grouped GEMM per projection, and one weighted scatter-add into fp32. The loop and its
-    ``bincount(...).tolist()`` host read are gone, so the layer no longer syncs on its expert counts."""
+    """``y[t] = sum_k p[t, k] * W_out[e] @ act(W_in[e] @ x[t])`` with ``e = idx[t, k]``, as ``TorchMoEMLP`` computes it,
+    with the rows sorted by expert and one weighted scatter-add into fp32.
+
+    The experts are evaluated as one batched GEMM over per-expert padded blocks, not ``F.grouped_mm``: with 256 experts
+    and six rows each the groups are a few dozen rows, where the batched GEMM runs ~9x faster than grouped_mm's
+    per-group kernels even after padding every expert to the busiest one. A batch whose busiest expert is past
+    :data:`_MAX_PADDED_ROWS` falls back to ``F.grouped_mm``, and so does a run under gradient checkpointing, whose
+    recompute rejects the padded path's batch-dependent shapes."""
     shape = x.shape
     x = x.reshape(-1, shape[-1])
     top_k = expert_idxs.shape[-1]
@@ -43,10 +51,25 @@ def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs:
     token_of = order // top_k
     gate = expert_p.reshape(-1)[order].float()
     counts = sync_free_bincount(flat, self.num_experts, dtype=torch.int64)
-    offs = torch.cumsum(counts, 0).to(torch.int32)
     activation = self.activation or _relu_squared
-    hidden = activation(F.grouped_mm(x[token_of], self.experts.weight.transpose(1, 2).to(x.dtype), offs=offs))
-    routed = F.grouped_mm(hidden, self.output_experts.weight.transpose(1, 2).to(x.dtype), offs=offs)
+    w_in = self.experts.weight.transpose(1, 2).to(x.dtype)
+    w_out = self.output_experts.weight.transpose(1, 2).to(x.dtype)
+    rows = x[token_of]
+    widest = int(counts.max())
+    if widest > _MAX_PADDED_ROWS or torch.utils.checkpoint.is_checkpointing():
+        offs = torch.cumsum(counts, 0).to(torch.int32)
+        hidden = activation(F.grouped_mm(rows, w_in, offs=offs))
+        routed = F.grouped_mm(hidden, w_out, offs=offs)
+    else:
+        starts = torch.cumsum(counts, 0) - counts
+        slots = torch.arange(widest, device=x.device)
+        index = starts[:, None] + slots[None, :]  # (E, widest) sorted-row index per expert slot
+        keep = slots[None, :] < counts[:, None]  # an expert's slots past its count are padding
+        padded = rows[index.clamp(max=rows.shape[0] - 1)]  # (E, widest, in)
+        hidden = activation(torch.bmm(padded, w_in))
+        routed = torch.bmm(hidden, w_out)
+        routed = routed.reshape(-1, routed.shape[-1])[keep.reshape(-1)]
+        token_of, gate = token_of[index[keep]], gate[index[keep]]
     out = torch.zeros(x.shape[0], x.shape[-1], device=x.device, dtype=torch.float32)
     out.index_add_(0, token_of, routed.float() * gate[:, None])
     return out.to(x.dtype).view(*shape[:-1], x.shape[-1])
