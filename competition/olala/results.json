@@ -1,0 +1,17 @@
+{
+  "model": "OVHaiLLM/Olala-v1.0-mini-7A1B",
+  "hardware": "RTX 6000 PRO (NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB)",
+  "benchmark": "competition/olala/bench.py, one optimizer step through Halo model loading on a fixed token batch, median of 5 timed steps after 2 discarded warm-up steps",
+  "optimizer": "Halo AdamWBF16",
+  "seed": 0,
+  "points": [
+    {"seq": 1024,  "batch": 1, "checkpointing": false, "baseline_ms": 5988.17,  "baseline_tok_s": 171.0, "value_ms": 630.0,  "value_tok_s": 1625.3, "ratio": 9.50, "loss_first": 0.072835},
+    {"seq": 2048,  "batch": 1, "checkpointing": true,  "baseline_ms": 10707.75, "baseline_tok_s": 191.3, "value_ms": 1719.6, "value_tok_s": 1191.0, "ratio": 6.23, "loss_first": 0.03693},
+    {"seq": 4096,  "batch": 1, "checkpointing": true,  "baseline_ms": 18162.83, "baseline_tok_s": 225.5, "value_ms": 2778.81,"value_tok_s": 1474.0, "ratio": 6.54, "loss_first": 0.072835},
+    {"seq": 8192,  "batch": 1, "checkpointing": true,  "baseline_ms": 41185.62, "baseline_tok_s": 198.9, "value_ms": 5303.15,"value_tok_s": 1544.7, "ratio": 7.77},
+    {"seq": 16384, "batch": 1, "checkpointing": true,  "baseline_ms": 121095.89,"baseline_tok_s": 135.3, "value_ms": 14827.16,"value_tok_s": 1105.0, "ratio": 8.17}
+  ],
+  "geometric_mean_ratio_1k_to_16k": 7.53,
+  "not_measured": ["seq 32768 batch 1: out of memory on both sides on a 96 GB card"],
+  "notes": "Loss_first is the first forward's loss on identical weights and token IDs; base and head agree to ~0.4%, inside the reference kit's 1% floor. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is needed at 16k."
+}
