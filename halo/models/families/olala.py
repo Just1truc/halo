@@ -7,12 +7,14 @@ the scan is compiled, and the three device-to-host reads the dense forward takes
 
 from __future__ import annotations
 
+import functools
 import inspect
 import logging
 from types import ModuleType
 
 import torch
 import torch.nn.functional as F
+from transformers.modeling_utils import PreTrainedModel
 
 from halo.env import env_flag, env_int
 from halo.kernels.histogram import sync_free_bincount
@@ -27,6 +29,9 @@ _MOE_FORWARD_PARAMETERS = ("self", "x")
 # Per-expert row cap for the padded batched-GEMM expert path; a batch whose busiest expert exceeds it falls back to
 # F.grouped_mm, whose tiny per-expert groups are far slower but have no padding bound.
 _MAX_PADDED_ROWS = 2048
+# Set once a model's gradient checkpointing is turned on: the padded expert path's batch-dependent shapes cannot
+# survive a recompute (the router shifts a row, so the padded width differs by one), so it falls back to grouped_mm.
+_CHECKPOINTING = {"on": False}
 
 
 def _relu_squared(hidden: torch.Tensor) -> torch.Tensor:
@@ -56,22 +61,31 @@ def _grouped_experts(self, x: torch.Tensor, expert_p: torch.Tensor, expert_idxs:
     w_out = self.output_experts.weight.transpose(1, 2).to(x.dtype)
     rows = x[token_of]
     widest = int(counts.max())
-    if widest > _MAX_PADDED_ROWS or getattr(self, "gradient_checkpointing", False):
+    if widest > _MAX_PADDED_ROWS or (_CHECKPOINTING["on"] and not env_flag("HALO_OLALA_PADDED_CKPT", False)):
         offs = torch.cumsum(counts, 0).to(torch.int32)
         hidden = activation(F.grouped_mm(rows, w_in, offs=offs))
         routed = F.grouped_mm(hidden, w_out, offs=offs)
     else:
+        # Scatter each row into its expert's padded block in place. Gathering rows[index] instead would put a bf16
+        # gather here whose backward is a bf16 atomic scatter into every source row -- one of the step's most
+        # expensive kernels; the in-place scatter's backward is a plain gather. A padded slot keeps token 0 with a
+        # zero weight, so it adds nothing.
         starts = torch.cumsum(counts, 0) - counts
-        slots = torch.arange(widest, device=x.device)
-        index = starts[:, None] + slots[None, :]  # (E, widest) sorted-row index per expert slot
-        keep = slots[None, :] < counts[:, None]  # an expert's slots past its count are padding
-        padded = rows[index.clamp(max=rows.shape[0] - 1)]  # (E, widest, in)
+        expert = flat[order]  # (N,) the expert of each sorted row
+        rank = torch.arange(rows.shape[0], device=x.device) - starts[expert]
+        total = self.num_experts * widest
+        slot = expert * widest + rank  # (N,) each row's slot in the padded block
+        padded = x.new_zeros(self.num_experts, widest, x.shape[-1])
+        padded.view(-1, x.shape[-1])[slot] = rows
         hidden = activation(torch.bmm(padded, w_in))
         routed = torch.bmm(hidden, w_out)
-        routed = routed.reshape(-1, routed.shape[-1])[keep.reshape(-1)]
-        token_of, gate = token_of[index[keep]], gate[index[keep]]
+        slot_token = torch.zeros(total, dtype=torch.int64, device=x.device)
+        slot_gate = torch.zeros(total, dtype=torch.float32, device=x.device)
+        slot_token[slot] = token_of
+        slot_gate[slot] = gate
+        token_of, gate = slot_token, slot_gate
     out = torch.zeros(x.shape[0], x.shape[-1], device=x.device, dtype=torch.float32)
-    out.index_add_(0, token_of, routed.float() * gate[:, None])
+    out.index_add_(0, token_of, routed.reshape(-1, routed.shape[-1]).float() * gate[:, None])
     return out.to(x.dtype).view(*shape[:-1], x.shape[-1])
 
 
@@ -182,8 +196,27 @@ def _patch_scan(module: ModuleType) -> None:
             return segment(*args, **kwargs)
 
         module._mamba3_mimo_torch_segment = chunked
-    module._mamba3_mimo = torch.compile(scan, dynamic=False)
+    if env_flag("HALO_OLALA_SCAN_COMPILE", True):
+        module._mamba3_mimo = torch.compile(scan, dynamic=False)
     logger.info(f"Olala: the Mamba-3 chunk scan is compiled at chunk length {block} with no cu_seqlens host read")
+
+
+def _install_checkpointing_watch() -> None:
+    """Wrap the model's own checkpoint-enabling entry points so :data:`_CHECKPOINTING` reflects the run. transformers
+    records the flag on the checkpointed layers, which the expert modules cannot read, and the recompute's router can
+    shift a row between experts, so the padded path's width must not depend on the batch."""
+    for name in ("gradient_checkpointing_enable", "activation_checkpointing_enable"):
+        original = getattr(PreTrainedModel, name, None)
+        if original is None or getattr(original, "_halo_olala_watch", False):
+            continue
+
+        @functools.wraps(original)
+        def enable(self, *args, __original=original, **kwargs):
+            _CHECKPOINTING["on"] = True
+            return __original(self, *args, **kwargs)
+
+        enable._halo_olala_watch = True
+        setattr(PreTrainedModel, name, enable)
 
 
 def _patch_moe_experts(module: ModuleType) -> None:
@@ -217,4 +250,7 @@ def _patch_moe_experts(module: ModuleType) -> None:
 
 def apply_olala_patches() -> None:
     """Idempotent: register the remote-module hook that patches the MoE block, the sync-free counts and the scan."""
+    if env_flag("HALO_OLALA_DETERMINISTIC", False):
+        torch.use_deterministic_algorithms(True)
+    _install_checkpointing_watch()
     register_remote_class_hook(_patch_moe_experts)
