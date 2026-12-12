@@ -117,6 +117,22 @@ def _pack_cu_seqlens(module: ModuleType) -> None:
     module._pack_cu_seqlens = packed
 
 
+def _patch_packed_cu_seqlens(module: ModuleType) -> None:
+    """``_packed_doc_cu_seqlens`` finds document boundaries with ``(position_ids[0] == 0).nonzero()``, a data-dependent
+    host read the model forward takes on every batch-1 step. It cannot run inside a capture, and a single-document row
+    -- the only shape a graph holds -- needs no boundaries, so under capture it answers dense."""
+    original = getattr(module, "_packed_doc_cu_seqlens", None)
+    if original is None:
+        return
+
+    def packed(position_ids, device, _original=original):
+        if torch.cuda.is_current_stream_capturing():
+            return None, None
+        return _original(position_ids, device)
+
+    module._packed_doc_cu_seqlens = packed
+
+
 def _patch_scan(module: ModuleType) -> None:
     """Compile the remote pure-torch Mamba-3 scan, which the wrapper runs when ``mamba_ssm``'s chunk kernel is absent.
     Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse. A ``cu_seqlens`` that holds a
@@ -162,6 +178,7 @@ def _patch_moe_experts(module: ModuleType) -> None:
         moe.forward = _moe_forward
         logger.info("Olala: the MoE forward takes its expert count through the sync-free histogram")
     _pack_cu_seqlens(module)
+    _patch_packed_cu_seqlens(module)
     _patch_scan(module)
 
 

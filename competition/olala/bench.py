@@ -17,6 +17,7 @@ import os
 import statistics
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -39,7 +40,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch", type=int, default=defaults["batch"])
     parser.add_argument("--steps", type=int, default=defaults["steps"])
     parser.add_argument("--seed", type=int, default=defaults["seed"])
-    parser.add_argument("--checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--lr", type=float, default=defaults.get("lr", 2e-5))
+    parser.add_argument("--checkpointing", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--out", default="")
     return parser.parse_args()
 
@@ -51,6 +53,15 @@ def build_batch(tok, seq: int, batch: int, seed: int) -> torch.Tensor:
     return ids.unsqueeze(0).repeat(batch, 1).contiguous().to("cuda")
 
 
+def build_optimizer(model, lr: float):
+    """Halo's fused AdamWBF16, the optimizer Halo's SFT uses under bf16, so the step time reflects a real Halo run;
+    both sides take it, so it is part of what is being compared, not a difference between them."""
+    from halo.optimizers.adamw_bf16 import adamw_bf16_optimizer_from_args
+
+    args = SimpleNamespace(learning_rate=lr, adam_beta1=0.9, adam_beta2=0.999, adam_epsilon=1e-8, weight_decay=0.0)
+    return adamw_bf16_optimizer_from_args(model, args, [])
+
+
 def main() -> None:
     args = parse_args()
     config = AutoConfig.from_pretrained(args.model, trust_remote_code=True)
@@ -60,7 +71,7 @@ def main() -> None:
     model = model.to("cuda").train()
     if args.checkpointing:
         model.gradient_checkpointing_enable()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
+    optimizer = build_optimizer(model, args.lr)
     ids = build_batch(tokenizer, args.seq, args.batch, args.seed)
 
     def step() -> float:
@@ -70,13 +81,14 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
         return float(out.loss)
 
-    losses, times = [], []
+    losses, times, all_times = [], [], []
     try:
         for index in range(args.steps + 2):  # two discarded warm-up steps carry the first compile
             torch.cuda.synchronize()
             start = time.time()
             losses.append(step())
             torch.cuda.synchronize()
+            all_times.append(round((time.time() - start) * 1000, 1))
             if index >= 2:
                 times.append(time.time() - start)
     except torch.cuda.OutOfMemoryError:
@@ -96,6 +108,8 @@ def main() -> None:
         "step_ms": round(elapsed * 1000, 2),
         "tokens_per_second": round(tokens / elapsed, 1),
         "step_ms_all": [round(t * 1000, 1) for t in times],
+        "chunk": os.environ.get("HALO_OLALA_CHUNK", "64"),
+        "warmup_ms": all_times[:2],
         "loss_first": round(losses[0], 6),
         "loss_last": round(losses[-1], 6),
         "gpu": torch.cuda.get_device_name(0),
