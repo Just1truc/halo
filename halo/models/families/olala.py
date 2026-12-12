@@ -160,13 +160,13 @@ def _patch_scan(module: ModuleType) -> None:
     """Compile the remote pure-torch Mamba-3 scan, which the wrapper runs when ``mamba_ssm``'s chunk kernel is absent.
     Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse. ``HALO_OLALA_CHUNK`` sets the
     chunk length the loop steps by: a longer chunk is fewer, larger einsums, trading intra-chunk work for launch count.
-    A ``cu_seqlens`` that holds a single ``[0, S]`` segment (a dense batch-1 row) is dropped before the call, since
-    reading its bounds back with ``tolist`` would be a device sync inside the graph. ``mamba_ssm``'s own kernel, when it
-    imported, is never touched."""
+    64 is the fastest here (651 ms at 256 is ~5% better but does not fit memory). A ``cu_seqlens`` that holds a single
+    ``[0, S]`` segment (a dense batch-1 row) is dropped before the call, since reading its bounds back with ``tolist``
+    would be a device sync inside the graph. ``mamba_ssm``'s own kernel, when it imported, is never touched."""
     reference = getattr(module, "_mamba3_mimo_torch", None)
     if getattr(module, "_mamba3_mimo", "missing") is not None or reference is None:
         return
-    block = env_int("HALO_OLALA_CHUNK", 256)
+    block = env_int("HALO_OLALA_CHUNK", 64)
     segment = module._mamba3_mimo_torch_segment if block != 64 else None
 
     def scan(*args, **kwargs):
