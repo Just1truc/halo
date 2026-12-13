@@ -1,0 +1,630 @@
+==== host
+Wed Dec  9 16:36:59 UTC 2026
+16
+name, driver_version
+NVIDIA H200, 620.70.06
+head 64a75db738a2f773e86892fc08c5e6d98dc6f8ce base 2ffbfc15639dc288163214618e17a2e76d63c1fa
+==== run gpt-oss-20b-tokenization-cpu16
+[compare] scratch root /tmp/halo-job/ref (from --root)
+[compare] gpt-oss-20b-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+{
+ "repo": "HuggingFaceFW/fineweb-edu",
+ "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+ "file": "sample/10BT/000_00000.parquet",
+ "rows": 100000,
+ "columns": [
+  "id",
+  "text"
+ ],
+ "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+ "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
+}
+12/09/2026 16:38:29 - WARNING - huggingface_hub.utils._http - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/warm-up-head
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/warm-up-base
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-1
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-1
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-2
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-2
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-3
+[compare] gpt-oss-20b-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-3
+gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   4,247,162.1        93,194,230.2   21.943  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 21.943 (+2094.3%, 1 points outside noise)
+[compare] wrote /tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/result.json
+==== report gpt-oss-20b-tokenization-cpu16
+gpt-oss-20b-tokenization-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   4,247,162.1        93,194,230.2   21.943  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 21.943 (+2094.3%, 1 points outside noise)
+
+result:
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
+  baseline: 4247162.1
+  value: 93194230.2
+  conditions: 'reference row gpt-oss-20b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map workers
+    on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved repeats
+    per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 21.9427 (+2094.27%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests.'
+  points:
+  - label: whole sample
+    baseline: 4247162.1
+    value: 93194230.2
+
+==== result.json gpt-oss-20b-tokenization-cpu16
+{
+ "row": "gpt-oss-20b-tokenization-cpu16",
+ "method": "tokenization",
+ "launcher": "preparation",
+ "unit": "text-tokens",
+ "model": {
+  "id": "openai/gpt-oss-20b",
+  "revision": "6cee5e81ee83917806bbde320786a8fb61efebee"
+ },
+ "cpus_pinned": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "warm_up": "run",
+ "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
+ "head_commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+ "head": {
+  "commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+  "modified": false,
+  "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "head_changed_during_run": false,
+ "config": "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml",
+ "kit": {
+  "scripts/benchmarks/reference/compare.py": {
+   "head": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+   "base": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2"
+  },
+  "scripts/benchmarks/reference/rows.py": {
+   "head": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+   "base": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940"
+  },
+  "scripts/benchmarks/reference/provenance.py": {
+   "head": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+   "base": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b"
+  },
+  "scripts/benchmarks/reference/launching.py": {
+   "head": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+   "base": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2"
+  },
+  "scripts/benchmarks/reference/judging.py": {
+   "head": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+   "base": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d"
+  },
+  "scripts/benchmarks/reference/recording.py": {
+   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+  },
+  "scripts/benchmarks/reference/data.py": {
+   "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+   "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
+  },
+  "scripts/benchmarks/reference/canonical.py": {
+   "head": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+   "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
+  },
+  "scripts/benchmarks/reference/preference_data.py": {
+   "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+   "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
+  },
+  "scripts/benchmarks/reference/labelled_data.py": {
+   "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+   "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
+  },
+  "scripts/benchmarks/reference/rollouts.py": {
+   "head": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+   "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
+  },
+  "scripts/benchmarks/reference/preparation.py": {
+   "head": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+   "base": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413"
+  },
+  "scripts/benchmarks/reference/rl_metrics.py": {
+   "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+   "base": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "scripts/benchmarks/reference/rows.yaml": {
+   "head": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+   "base": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c"
+  },
+  "tests/common/equivalence/revisions.py": {
+   "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+   "base": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56"
+  },
+  "tests/common/ports.py": {
+   "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+   "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml": {
+   "head": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6",
+   "base": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"
+  }
+ },
+ "kit_modified": false,
+ "gpu_name": null,
+ "world_size": null,
+ "versions": {
+  "datasets": "5.0.1",
+  "pyarrow": "24.0.0",
+  "python": "3.12.3",
+  "tokenizers": "0.23.1",
+  "transformers": "5.24.1"
+ },
+ "data_sha256": {
+  "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5",
+  "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+ },
+ "repeats": 3,
+ "steps": 0,
+ "seed": null,
+ "points_complete": true,
+ "points_missing": [],
+ "points_outside_row": [],
+ "row_points": [
+  {
+   "key": "sample",
+   "measured": "sample",
+   "label": "whole sample"
+  }
+ ],
+ "max_batch": [],
+ "points": [
+  {
+   "point": "whole sample",
+   "key": "sample",
+   "fit_problems": [],
+   "base_fits": true,
+   "head_fits": true,
+   "base_rate": 4247162.073009919,
+   "base_repeats": [
+    4272918.594864463,
+    4221051.150984521,
+    4247162.073009919
+   ],
+   "base_launches": [
+    {
+     "tokens_per_second": 4272918.594864463,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-1"
+    },
+    {
+     "tokens_per_second": 4221051.150984521,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-2"
+    },
+    {
+     "tokens_per_second": 4247162.073009919,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/base-3"
+    }
+   ],
+   "head_rate": 93194230.21720324,
+   "head_repeats": [
+    94359689.29774699,
+    86984099.49359101,
+    93194230.21720324
+   ],
+   "head_launches": [
+    {
+     "tokens_per_second": 94359689.29774699,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-1"
+    },
+    {
+     "tokens_per_second": 86984099.49359101,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-2"
+    },
+    {
+     "tokens_per_second": 93194230.21720324,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-tokenization-cpu16/sample/head-3"
+    }
+   ],
+   "noise_margin": 0.037307103051274985,
+   "within_noise": false,
+   "speedup": 21.94270635666076,
+   "checks": {
+    "inputs": {
+     "pass": true,
+     "base": {
+      "tokenizer_sha256": "5d166cf76a735006c818d9bbd4e4052ec03011c243969a1b6d6697685bc77b70",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+      "workers": 16,
+      "cpus_pinned": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13,
+       14,
+       15
+      ],
+      "digest_columns": [
+       "input_ids"
+      ]
+     },
+     "repeats": {}
+    },
+    "batch_digests": {
+     "pass": true,
+     "problems": []
+    }
+   }
+  }
+ ],
+ "verdict": {
+  "gain": 21.94270635666076,
+  "points_measured": 1,
+  "points_outside_noise": 1,
+  "points_fit_on_head_only": [],
+  "failed": [],
+  "pass": true
+ },
+ "wall_seconds": 354.9,
+ "launch_seconds": 271.2,
+ "launches": 8
+}
+==== run gpt-oss-20b-data-processing-cpu16
+[compare] scratch root /tmp/halo-job/ref (from --root)
+[compare] gpt-oss-20b-data-processing-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/warm-up-head
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/warm-up-base
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-1
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-1
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-2
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-2
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-3
+[compare] gpt-oss-20b-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-3
+gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,463.2            19,109.5    5.518  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 5.518 (+451.8%, 1 points outside noise)
+[compare] wrote /tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/result.json
+==== report gpt-oss-20b-data-processing-cpu16
+gpt-oss-20b-data-processing-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       3,463.2            19,109.5    5.518  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 5.518 (+451.8%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 3463.2
+  value: 19109.5
+  conditions: 'reference row gpt-oss-20b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 5.5179 (+451.79%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests.'
+  points:
+  - label: whole sample
+    baseline: 3463.2
+    value: 19109.5
+
+==== result.json gpt-oss-20b-data-processing-cpu16
+{
+ "row": "gpt-oss-20b-data-processing-cpu16",
+ "method": "data-processing",
+ "launcher": "preparation",
+ "unit": "rows",
+ "model": {
+  "id": "openai/gpt-oss-20b",
+  "revision": "6cee5e81ee83917806bbde320786a8fb61efebee"
+ },
+ "cpus_pinned": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "warm_up": "run",
+ "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
+ "head_commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+ "head": {
+  "commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+  "modified": false,
+  "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "head_changed_during_run": false,
+ "config": "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml",
+ "kit": {
+  "scripts/benchmarks/reference/compare.py": {
+   "head": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+   "base": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2"
+  },
+  "scripts/benchmarks/reference/rows.py": {
+   "head": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+   "base": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940"
+  },
+  "scripts/benchmarks/reference/provenance.py": {
+   "head": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+   "base": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b"
+  },
+  "scripts/benchmarks/reference/launching.py": {
+   "head": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+   "base": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2"
+  },
+  "scripts/benchmarks/reference/judging.py": {
+   "head": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+   "base": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d"
+  },
+  "scripts/benchmarks/reference/recording.py": {
+   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+  },
+  "scripts/benchmarks/reference/data.py": {
+   "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+   "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
+  },
+  "scripts/benchmarks/reference/canonical.py": {
+   "head": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+   "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
+  },
+  "scripts/benchmarks/reference/preference_data.py": {
+   "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+   "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
+  },
+  "scripts/benchmarks/reference/labelled_data.py": {
+   "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+   "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
+  },
+  "scripts/benchmarks/reference/rollouts.py": {
+   "head": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+   "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
+  },
+  "scripts/benchmarks/reference/preparation.py": {
+   "head": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+   "base": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413"
+  },
+  "scripts/benchmarks/reference/rl_metrics.py": {
+   "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+   "base": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "scripts/benchmarks/reference/rows.yaml": {
+   "head": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+   "base": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c"
+  },
+  "tests/common/equivalence/revisions.py": {
+   "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+   "base": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56"
+  },
+  "tests/common/ports.py": {
+   "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+   "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml": {
+   "head": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6",
+   "base": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"
+  }
+ },
+ "kit_modified": false,
+ "gpu_name": null,
+ "world_size": null,
+ "versions": {
+  "datasets": "5.0.1",
+  "pyarrow": "24.0.0",
+  "python": "3.12.3",
+  "tokenizers": "0.23.1",
+  "transformers": "5.24.1"
+ },
+ "data_sha256": {
+  "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5",
+  "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+ },
+ "repeats": 3,
+ "steps": 0,
+ "seed": null,
+ "points_complete": true,
+ "points_missing": [],
+ "points_outside_row": [],
+ "row_points": [
+  {
+   "key": "sample",
+   "measured": "sample",
+   "label": "whole sample"
+  }
+ ],
+ "max_batch": [],
+ "points": [
+  {
+   "point": "whole sample",
+   "key": "sample",
+   "fit_problems": [],
+   "base_fits": true,
+   "head_fits": true,
+   "base_rate": 3463.2034632034633,
+   "base_repeats": [
+    3462.9636042525194,
+    3463.2034632034633,
+    3519.7634718946883
+   ],
+   "base_launches": [
+    {
+     "input_rows_per_second": 3462.9636042525194,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-1"
+    },
+    {
+     "input_rows_per_second": 3463.2034632034633,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-2"
+    },
+    {
+     "input_rows_per_second": 3519.7634718946883,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/base-3"
+    }
+   ],
+   "head_rate": 19109.49742021785,
+   "head_repeats": [
+    19646.36542239686,
+    18281.535648994515,
+    19109.49742021785
+   ],
+   "head_launches": [
+    {
+     "input_rows_per_second": 19646.36542239686,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-1"
+    },
+    {
+     "input_rows_per_second": 18281.535648994515,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-2"
+    },
+    {
+     "input_rows_per_second": 19109.49742021785,
+     "dir": "/tmp/halo-job/ref/results/gpt-oss-20b-data-processing-cpu16/sample/head-3"
+    }
+   ],
+   "noise_margin": 0.08885201012723758,
+   "within_noise": false,
+   "speedup": 5.517867380087904,
+   "checks": {
+    "inputs": {
+     "pass": true,
+     "base": {
+      "tokenizer_sha256": "5d166cf76a735006c818d9bbd4e4052ec03011c243969a1b6d6697685bc77b70",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+      "workers": 16,
+      "cpus_pinned": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13,
+       14,
+       15
+      ],
+      "digest_columns": [
+       "input_ids",
+       "seq_lengths"
+      ]
+     },
+     "repeats": {}
+    },
+    "batch_digests": {
+     "pass": true,
+     "problems": []
+    }
+   }
+  }
+ ],
+ "verdict": {
+  "gain": 5.517867380087904,
+  "points_measured": 1,
+  "points_outside_noise": 1,
+  "points_fit_on_head_only": [],
+  "failed": [],
+  "pass": true
+ },
+ "wall_seconds": 292.2,
+ "launch_seconds": 287.8,
+ "launches": 8
+}
+==== cold run.command
+REFERENCE_RESULT {"row":"gpt-oss-20b-tokenization-cpu16","point":null,"unit":"text-tokens/s","rate":90762249.38479017,"seconds":21.9,"batch_digests_sha256":"492a3649e34aa05aa6c7eeb5086016042327a2ca041d9c5bd531457dc9043e58","tokenizer_sha256":"5d166cf76a735006c818d9bbd4e4052ec03011c243969a1b6d6697685bc77b70","sample_sha256":"6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf","workers":16,"cpus_pinned":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],"digest_columns":["input_ids"],"world_size":null,"gpu_name":null,"data_sha256":{"text_sha256":"387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5","file_sha256":"6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"},"kit":{"scripts/benchmarks/reference/compare.py":"e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2","scripts/benchmarks/reference/rows.py":"760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940","scripts/benchmarks/reference/provenance.py":"936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b","scripts/benchmarks/reference/launching.py":"64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2","scripts/benchmarks/reference/judging.py":"9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d","scripts/benchmarks/reference/recording.py":"16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8","scripts/benchmarks/reference/data.py":"6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8","scripts/benchmarks/reference/canonical.py":"334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec","scripts/benchmarks/reference/preference_data.py":"c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8","scripts/benchmarks/reference/labelled_data.py":"5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc","scripts/benchmarks/reference/rollouts.py":"94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47","scripts/benchmarks/reference/preparation.py":"87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413","scripts/benchmarks/reference/rl_metrics.py":"42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65","scripts/benchmarks/reference/rows.yaml":"8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c","tests/common/equivalence/revisions.py":"34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56","tests/common/ports.py":"d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507","scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml":"c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"}}
+cold_seconds 104
+==== ruff
+All checks passed!
+15 files already formatted
+==== gcc warnings
+gcc clean
+==== pytest conventions + touched data tests
+FAILED tests/cpu/conventions/test_first_step_checks.py::test_the_recorder_catches_a_backward_through_an_in_place_collective
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_the_store_outlives_the_first_rank_to_exit
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them[torchrun_default-one_rank]
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them[torchrun_default-two_ranks]
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them[caller_export-one_rank]
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_each_rank_starts_with_torchrun_omp_threads_and_partial_state_keeps_them[caller_export-two_ranks]
+FAILED tests/cpu/conventions/test_gloo_harness.py::test_ranks_waiting_on_a_peer_that_polls_without_end_are_killed_at_the_stall_bound
+FAILED tests/cpu/conventions/test_group_max_abs_diff.py::test_group_max_abs_diff_reads_identity_difference_and_nan
+FAILED tests/cpu/conventions/test_harness_family_rosters.py::test_a_family_one_tree_lacks_never_reaches_its_families[cp_equivalence-checkout]
+FAILED tests/cpu/conventions/test_harness_family_rosters.py::test_a_family_one_tree_lacks_never_reaches_its_families[cp_equivalence-head]
+FAILED tests/cpu/conventions/test_host_peak_rss.py::test_the_peak_follows_an_allocation_and_restarts_on_a_reset
+FAILED tests/cpu/conventions/test_offline_grpo_oracles.py::test_every_rank_collates_rank_zeros_kl_rows
+FAILED tests/cpu/conventions/test_offline_grpo_oracles.py::test_a_scan_that_raises_on_rank_zero_raises_on_every_rank
+FAILED tests/cpu/conventions/test_offline_grpo_oracles.py::test_kl_rows_of_a_tied_moe_clear_on_the_doubled_head_the_check_compares
+FAILED tests/cpu/conventions/test_port_allocation.py::test_ports_lie_below_the_ephemeral_range
+FAILED tests/cpu/conventions/test_port_allocation.py::test_concurrent_xdist_workers_never_share_a_port
+FAILED tests/cpu/conventions/test_port_allocation.py::test_sessions_that_share_a_pid_draw_apart
+FAILED tests/cpu/conventions/test_port_allocation.py::test_a_listening_port_is_never_handed_out
+FAILED tests/cpu/conventions/test_port_allocation.py::test_a_port_in_time_wait_is_never_handed_out
+FAILED tests/cpu/conventions/test_routed_first_step.py::test_the_clean_path_passes_every_routed_check_a_clear_factor_inside[ep1]
+FAILED tests/cpu/conventions/test_routed_first_step.py::test_the_clean_path_passes_every_routed_check_a_clear_factor_inside[etp2]
+FAILED tests/cpu/conventions/test_routed_first_step.py::test_a_halved_combine_fails_the_outputs_and_the_gradients_a_clear_factor_past[ep1]
+FAILED tests/cpu/conventions/test_routed_first_step.py::test_a_halved_combine_fails_the_outputs_and_the_gradients_a_clear_factor_past[etp2]
+FAILED tests/cpu/data/test_map_callable_pickling.py::test_every_rank_holds_the_single_process_rows_under_its_cache_name[shared-filesystem]
+FAILED tests/cpu/data/test_map_callable_pickling.py::test_every_rank_holds_the_single_process_rows_under_its_cache_name[per-node-storage]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_the_layout_holds_plain_replicas_and_plain_routed_params[qwen3_moe]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_the_layout_holds_plain_replicas_and_plain_routed_params[gpt_oss]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_every_dense_parameter_is_captured_whole_and_no_plain_routed_one[qwen3_moe]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_every_dense_parameter_is_captured_whole_and_no_plain_routed_one[gpt_oss]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_the_captured_gradient_is_the_references[qwen3_moe]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_the_captured_gradient_is_the_references[gpt_oss]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_a_hand_sliced_parameter_is_gathered_over_the_tp_group
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_a_parameter_left_out_of_the_capture_fails_dense_coverage[qwen3_moe]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_a_parameter_left_out_of_the_capture_fails_dense_coverage[gpt_oss]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_a_parameter_without_its_gradient_raises[qwen3_moe]
+ERROR tests/cpu/conventions/test_first_step_capture.py::test_a_parameter_without_its_gradient_raises[gpt_oss]
+ERROR tests/cpu/conventions/test_routed_first_step.py::test_a_dropped_expert_tp_reduce_fails_the_outputs_a_clear_factor_past
+ERROR tests/cpu/conventions/test_routed_first_step.py::test_an_uncompared_router_or_an_expert_zero_on_one_side_fails
+ERROR tests/cpu/conventions/test_routed_first_step.py::test_a_token_naming_one_expert_twice_fails_by_name
+ERROR tests/cpu/conventions/test_routed_first_step.py::test_a_step_with_nothing_recorded_or_pinned_fails_by_name
+ERROR tests/cpu/conventions/test_weight_update_checks.py::test_a_healthy_run_steps_every_tensor_and_moves_the_movable_ones
+ERROR tests/cpu/conventions/test_weight_update_checks.py::test_norms_the_optimizer_never_steps_fail[no_decay_group_unstepped]
+ERROR tests/cpu/conventions/test_weight_update_checks.py::test_norms_the_optimizer_never_steps_fail[norm_gradients_dropped]
+ERROR tests/cpu/conventions/test_weight_update_checks.py::test_a_zero_learning_rate_fails_the_movable_tensors
+25 failed, 950 passed, 7 skipped, 249 warnings, 19 errors, 4113 subtests passed in 482.56s (0:08:02)
+Stopping app - local entrypoint completed.
+==== done

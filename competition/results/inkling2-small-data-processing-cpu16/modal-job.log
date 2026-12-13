@@ -1,0 +1,574 @@
+==== host
+Thu Dec 10 14:44:16 UTC 2026
+16
+Model name:          unknown
+head 64a75db738a2f773e86892fc08c5e6d98dc6f8ce base 2ffbfc15639dc288163214618e17a2e76d63c1fa
+==== run inkling2-small-tokenization-cpu16
+[compare] scratch root /tmp/halo-job/ref (from --root)
+[compare] inkling2-small-tokenization-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+/usr/local/lib/python3.12/dist-packages/fla/utils/hardware.py:62: UserWarning: Triton is not supported on current platform, roll back to CPU.
+  _cpu_device_warning()
+{
+ "repo": "HuggingFaceFW/fineweb-edu",
+ "revision": "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9",
+ "file": "sample/10BT/000_00000.parquet",
+ "rows": 100000,
+ "columns": [
+  "id",
+  "text"
+ ],
+ "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+ "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5"
+}
+12/10/2026 14:46:03 - WARNING - huggingface_hub.utils._http - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/warm-up-head
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/warm-up-base
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-1
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-1
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-2
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-2
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-3
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-3
+inkling2-small-tokenization-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   3,637,836.7        94,626,554.2   26.012  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 26.012 (+2501.2%, 1 points outside noise)
+[compare] wrote /tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/result.json
+==== report inkling2-small-tokenization-cpu16
+inkling2-small-tokenization-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   3,637,836.7        94,626,554.2   26.012  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 26.012 (+2501.2%, 1 points outside noise)
+
+result:
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
+  baseline: 3637836.7
+  value: 94626554.2
+  conditions: 'reference row inkling2-small-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 26.0118 (+2501.18%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests.'
+  points:
+  - label: whole sample
+    baseline: 3637836.7
+    value: 94626554.2
+
+==== result.json inkling2-small-tokenization-cpu16
+{
+ "row": "inkling2-small-tokenization-cpu16",
+ "method": "tokenization",
+ "launcher": "preparation",
+ "unit": "text-tokens",
+ "model": {
+  "id": "thinkingmachines/Inkling-2-Small",
+  "revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c"
+ },
+ "cpus_pinned": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "warm_up": "run",
+ "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
+ "head_commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+ "head": {
+  "commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+  "modified": false,
+  "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "head_changed_during_run": false,
+ "config": "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml",
+ "kit": {
+  "scripts/benchmarks/reference/compare.py": {
+   "head": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+   "base": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2"
+  },
+  "scripts/benchmarks/reference/rows.py": {
+   "head": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+   "base": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940"
+  },
+  "scripts/benchmarks/reference/provenance.py": {
+   "head": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+   "base": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b"
+  },
+  "scripts/benchmarks/reference/launching.py": {
+   "head": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+   "base": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2"
+  },
+  "scripts/benchmarks/reference/judging.py": {
+   "head": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+   "base": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d"
+  },
+  "scripts/benchmarks/reference/recording.py": {
+   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+  },
+  "scripts/benchmarks/reference/data.py": {
+   "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+   "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
+  },
+  "scripts/benchmarks/reference/canonical.py": {
+   "head": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+   "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
+  },
+  "scripts/benchmarks/reference/preference_data.py": {
+   "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+   "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
+  },
+  "scripts/benchmarks/reference/labelled_data.py": {
+   "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+   "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
+  },
+  "scripts/benchmarks/reference/rollouts.py": {
+   "head": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+   "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
+  },
+  "scripts/benchmarks/reference/preparation.py": {
+   "head": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+   "base": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413"
+  },
+  "scripts/benchmarks/reference/rl_metrics.py": {
+   "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+   "base": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "scripts/benchmarks/reference/rows.yaml": {
+   "head": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+   "base": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c"
+  },
+  "tests/common/equivalence/revisions.py": {
+   "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+   "base": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56"
+  },
+  "tests/common/ports.py": {
+   "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+   "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml": {
+   "head": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6",
+   "base": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"
+  }
+ },
+ "kit_modified": false,
+ "gpu_name": null,
+ "world_size": null,
+ "versions": {
+  "datasets": "5.0.1",
+  "pyarrow": "24.0.0",
+  "python": "3.12.3",
+  "tokenizers": "0.23.1",
+  "transformers": "5.24.1"
+ },
+ "data_sha256": {
+  "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5",
+  "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+ },
+ "repeats": 3,
+ "steps": 0,
+ "seed": null,
+ "points_complete": true,
+ "points_missing": [],
+ "points_outside_row": [],
+ "row_points": [
+  {
+   "key": "sample",
+   "measured": "sample",
+   "label": "whole sample"
+  }
+ ],
+ "max_batch": [],
+ "points": [
+  {
+   "point": "whole sample",
+   "key": "sample",
+   "fit_problems": [],
+   "base_fits": true,
+   "head_fits": true,
+   "base_rate": 3637836.729533953,
+   "base_repeats": [
+    3617176.9955104114,
+    3637836.729533953,
+    3903804.9555572937
+   ],
+   "base_launches": [
+    {
+     "tokens_per_second": 3617176.9955104114,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-1"
+    },
+    {
+     "tokens_per_second": 3637836.729533953,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-2"
+    },
+    {
+     "tokens_per_second": 3903804.9555572937,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/base-3"
+    }
+   ],
+   "head_rate": 94626554.17804234,
+   "head_repeats": [
+    96727580.19036412,
+    94626554.17804234,
+    90180844.85294123
+   ],
+   "head_launches": [
+    {
+     "tokens_per_second": 96727580.19036412,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-1"
+    },
+    {
+     "tokens_per_second": 94626554.17804234,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-2"
+    },
+    {
+     "tokens_per_second": 90180844.85294123,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-tokenization-cpu16/sample/head-3"
+    }
+   ],
+   "noise_margin": 0.13836994053709362,
+   "within_noise": false,
+   "speedup": 26.011765016778266,
+   "checks": {
+    "inputs": {
+     "pass": true,
+     "base": {
+      "tokenizer_sha256": "75ee1c960924a2b63bd7999344c715ebb58fbb596ccea66e7bb7a21844e5bd00",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+      "workers": 16,
+      "cpus_pinned": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13,
+       14,
+       15
+      ],
+      "digest_columns": [
+       "input_ids"
+      ]
+     },
+     "repeats": {}
+    },
+    "batch_digests": {
+     "pass": true,
+     "problems": []
+    }
+   }
+  }
+ ],
+ "verdict": {
+  "gain": 26.011765016778263,
+  "points_measured": 1,
+  "points_outside_noise": 1,
+  "points_fit_on_head_only": [],
+  "failed": [],
+  "pass": true
+ },
+ "wall_seconds": 451.2,
+ "launch_seconds": 358.3,
+ "launches": 8
+}
+==== run inkling2-small-data-processing-cpu16
+[compare] scratch root /tmp/halo-job/ref (from --root)
+[compare] inkling2-small-data-processing-cpu16: 6 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/warm-up-head
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/warm-up-base
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-1
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-1
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-2
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-2
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-3
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-3
+inkling2-small-data-processing-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       2,851.1            18,244.8    6.399  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 6.399 (+539.9%, 1 points outside noise)
+[compare] wrote /tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/result.json
+==== report inkling2-small-data-processing-cpu16
+inkling2-small-data-processing-cpu16: base 2ffbfc15639d, head 64a75db738a2
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       2,851.1            18,244.8    6.399  inputs ok, batch_digests ok
+gain (geometric mean over 1 of 1 points): 6.399 (+539.9%, 1 points outside noise)
+
+result:
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
+  baseline: 2851.1
+  value: 18244.8
+  conditions: 'reference row inkling2-small-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 2ffbfc15639dc288163214618e17a2e76d63c1fa, gain 6.3992 (+539.92%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests.'
+  points:
+  - label: whole sample
+    baseline: 2851.1
+    value: 18244.8
+
+==== result.json inkling2-small-data-processing-cpu16
+{
+ "row": "inkling2-small-data-processing-cpu16",
+ "method": "data-processing",
+ "launcher": "preparation",
+ "unit": "rows",
+ "model": {
+  "id": "thinkingmachines/Inkling-2-Small",
+  "revision": "885d78bfca61a7e9a498e33cfa7ad35850533b8c"
+ },
+ "cpus_pinned": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15
+ ],
+ "warm_up": "run",
+ "base_commit": "2ffbfc15639dc288163214618e17a2e76d63c1fa",
+ "head_commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+ "head": {
+  "commit": "64a75db738a2f773e86892fc08c5e6d98dc6f8ce",
+  "modified": false,
+  "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+ },
+ "head_changed_during_run": false,
+ "config": "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml",
+ "kit": {
+  "scripts/benchmarks/reference/compare.py": {
+   "head": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2",
+   "base": "e3eb61ee95a1f9976fe4c6fa3c48e31bfaa6fee0a0739c854438d6dcb4cbeaf2"
+  },
+  "scripts/benchmarks/reference/rows.py": {
+   "head": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940",
+   "base": "760f881f23db1ede9c0a21708ca598f7cda6d32f4bcecda1d50ce3fcf8c19940"
+  },
+  "scripts/benchmarks/reference/provenance.py": {
+   "head": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b",
+   "base": "936abff5c178d978b378aed7ce4ba600810cd8bbc6defe8cb1c5a99e424a5c8b"
+  },
+  "scripts/benchmarks/reference/launching.py": {
+   "head": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2",
+   "base": "64df16b407aae775ebebaab3652105cae1c18a2d09a74da834053cd134acc0a2"
+  },
+  "scripts/benchmarks/reference/judging.py": {
+   "head": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d",
+   "base": "9c264a14fd3ab4725260dfc571d1169556bf2efd1415e9d5411c67b224b3ef0d"
+  },
+  "scripts/benchmarks/reference/recording.py": {
+   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
+   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+  },
+  "scripts/benchmarks/reference/data.py": {
+   "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
+   "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
+  },
+  "scripts/benchmarks/reference/canonical.py": {
+   "head": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec",
+   "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
+  },
+  "scripts/benchmarks/reference/preference_data.py": {
+   "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
+   "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
+  },
+  "scripts/benchmarks/reference/labelled_data.py": {
+   "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
+   "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
+  },
+  "scripts/benchmarks/reference/rollouts.py": {
+   "head": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47",
+   "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
+  },
+  "scripts/benchmarks/reference/preparation.py": {
+   "head": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413",
+   "base": "87d0078ca92f6e325ff0c24ee74c8b5c9f8353a07e3cd306bf5de746d509f413"
+  },
+  "scripts/benchmarks/reference/rl_metrics.py": {
+   "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
+   "base": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65"
+  },
+  "scripts/benchmarks/reference/rows.yaml": {
+   "head": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c",
+   "base": "8e7d7a824e3634ca58bef528485d2b064b61a607b64bbaee5ac2d7fe969fe79c"
+  },
+  "tests/common/equivalence/revisions.py": {
+   "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
+   "base": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56"
+  },
+  "tests/common/ports.py": {
+   "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
+   "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml": {
+   "head": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6",
+   "base": "c013adb6f4eb5ad3ef6599ed04ff7f56849ee04d990d229f94cee8b86e82e3b6"
+  }
+ },
+ "kit_modified": false,
+ "gpu_name": null,
+ "world_size": null,
+ "versions": {
+  "datasets": "5.0.1",
+  "pyarrow": "24.0.0",
+  "python": "3.12.3",
+  "tokenizers": "0.23.1",
+  "transformers": "5.24.1"
+ },
+ "data_sha256": {
+  "text_sha256": "387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5",
+  "file_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf"
+ },
+ "repeats": 3,
+ "steps": 0,
+ "seed": null,
+ "points_complete": true,
+ "points_missing": [],
+ "points_outside_row": [],
+ "row_points": [
+  {
+   "key": "sample",
+   "measured": "sample",
+   "label": "whole sample"
+  }
+ ],
+ "max_batch": [],
+ "points": [
+  {
+   "point": "whole sample",
+   "key": "sample",
+   "fit_problems": [],
+   "base_fits": true,
+   "head_fits": true,
+   "base_rate": 2851.1147858812797,
+   "base_repeats": [
+    2966.2148132767775,
+    2851.1147858812797,
+    2754.669164233376
+   ],
+   "base_launches": [
+    {
+     "input_rows_per_second": 2966.2148132767775,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-1"
+    },
+    {
+     "input_rows_per_second": 2851.1147858812797,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-2"
+    },
+    {
+     "input_rows_per_second": 2754.669164233376,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/base-3"
+    }
+   ],
+   "head_rate": 18244.845831052728,
+   "head_repeats": [
+    18907.165815844208,
+    18244.845831052728,
+    17056.114617090225
+   ],
+   "head_launches": [
+    {
+     "input_rows_per_second": 18907.165815844208,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-1"
+    },
+    {
+     "input_rows_per_second": 18244.845831052728,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-2"
+    },
+    {
+     "input_rows_per_second": 17056.114617090225,
+     "dir": "/tmp/halo-job/ref/results/inkling2-small-data-processing-cpu16/sample/head-3"
+    }
+   ],
+   "noise_margin": 0.15334388395023585,
+   "within_noise": false,
+   "speedup": 6.399197226783434,
+   "checks": {
+    "inputs": {
+     "pass": true,
+     "base": {
+      "tokenizer_sha256": "75ee1c960924a2b63bd7999344c715ebb58fbb596ccea66e7bb7a21844e5bd00",
+      "sample_sha256": "6c28be092469c33d983d50786511908b4a77261e8dda3c677e8c2d04f1889bcf",
+      "workers": 16,
+      "cpus_pinned": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13,
+       14,
+       15
+      ],
+      "digest_columns": [
+       "input_ids",
+       "seq_lengths"
+      ]
+     },
+     "repeats": {}
+    },
+    "batch_digests": {
+     "pass": true,
+     "problems": []
+    }
+   }
+  }
+ ],
+ "verdict": {
+  "gain": 6.399197226783434,
+  "points_measured": 1,
+  "points_outside_noise": 1,
+  "points_fit_on_head_only": [],
+  "failed": [],
+  "pass": true
+ },
+ "wall_seconds": 381.1,
+ "launch_seconds": 375.4,
+ "launches": 8
+}
+==== done

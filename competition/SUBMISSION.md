@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: openai/gpt-oss-20b
 - Category (optimization tracks): tokenization
 - Reference row (optimization tracks): gpt-oss-20b-tokenization-cpu16
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @Just1truc
 - Branch of the public fork that holds the final code: `tokenization-native` (Just1truc/halo)
 
@@ -39,12 +39,18 @@ call, then ran a second full pass, a row-by-row filter, to drop the rows it had 
   A text with no space after whitespace is cut by `str.split(" ")`, which cuts at the same places, and a
   piece the vocabulary holds whole is read with `token_to_id` when the model ignores merges.
 - Where the host has a C compiler, the cache runs in C (`halo/data/pipeline/native_chunk_bpe.c`, driven through
-  ctypes by `native_chunk_bpe.py`). The batch map compiles it with the image's `cc` in the process that forks its
-  workers, so they inherit it. The pre-tokenizer regex runs there as a backtracking program compiled from the pattern's
-  stdlib parse, each class a one-character `regex` that gives the ASCII characters' masks, and the BPE runs from the
-  tokenizer's own vocabulary and merges. One C pass encodes a batch; a chunk holding a character the encoder has not
-  been taught, or one the program leaves unsplit, goes back to the Python cache above with its place, and Python
-  inserts its ids and teaches the encoder the masks of its characters, so the next chunk of them stays in C.
+  ctypes by `native_chunk_bpe.py`), built at `-O1` with the image's `cc` while the tokenizer serializes. The
+  pre-tokenizer regex runs there as a backtracking program compiled from the pattern's stdlib parse, each class a
+  one-character `regex` that gives the masks of the ASCII characters at build, and of each block of 256 code points
+  before the first table holding one of them encodes. The BPE runs from the tokenizer's own vocabulary and merges,
+  which the build reads on every CPU.
+- With the C encoder the map needs no worker process (`coordinated_threaded_map` in
+  `halo/data/pipeline/coordinated_map.py`). It reads the text column as Arrow tables of `num_proc` times four blocks;
+  one C call encodes a table's blocks on `num_proc` threads that hold no GIL, each on a clone of the encoder, and the
+  clones share one lock-free cache of chunks and BPE pieces, so what one thread encodes is a hit in every other. C also
+  cuts each row to `max_length`, appends the EOS and writes the row offsets. Two Python threads keep the next tables
+  encoding while the map writes the last, and a table holds at most 1 GiB of text, so its ids fit an Arrow list
+  column's int32 offsets. A chunk the program leaves unsplit goes back to the Python cache above with its place.
 
 The chunk cache keeps the ids exact:
 
@@ -62,14 +68,49 @@ The chunk cache keeps the ids exact:
 ## Result
 
 The reference row is `gpt-oss-20b-tokenization-cpu16`: 16 pinned CPUs, 16 map workers, 3 interleaved repeats per
-side. The tokenize stage went from 4,951,300.1 to 46,231,560.6 text-tokens/s, a gain of 9.3373. The inputs and
-batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one HuggingFace Jobs
-run on an H200 machine. `result.json` and the job log are under
-`competition/results/gpt-oss-20b-tokenization-cpu16/`.
+side. The tokenize stage went from 4,247,162.1 to 93,194,230.2 text-tokens/s, a gain of 21.9427. The inputs and
+batch-digest checks passed on every repeat. `compare.py run` measured it against `base_commit` in one job on a Modal
+H200 container. `result.json` and the job log are under `competition/results/gpt-oss-20b-tokenization-cpu16/`.
 
 End to end, the whole packed bake (row `gpt-oss-20b-data-processing-cpu16`: load, tokenize, pack, write) went from
-3,996.2 to 18,775.8 input rows/s, a gain of 4.6985, in the same H200 job against the same base. Its `result.json` and
-log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
+3,463.2 to 19,109.5 input rows/s, a gain of 5.5179, in the same job against the same base. Its `result.json` and log
+are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
+
+### From a cold start
+
+The judges' command, `compare.py measure` on each gpt-oss row, run from an empty HF cache and an empty root on a Modal
+CPU container (16 CPUs, no GPU), base and head alternating, 3 launches each; medians below. The full command includes
+the sample and tokenizer downloads; the launch is what the kit times; the stage is what it judges. The batch digests
+match on every launch. The log is in `competition/results/cold-start/`; the Modal launchers of every run are in
+`competition/modal/`.
+
+| Row | Measure | Base | This branch | Saved | Gain |
+|---|---|---|---|---|---|
+| tokenization | full command | 138.6 s | 114.1 s | 24.5 s | 1.21 |
+| tokenization | launch | 53.2 s | 27.3 s | 25.9 s | 1.95 |
+| tokenization | tokenize stage | 26.5 s | 1.24 s | 25.3 s | 21.4 |
+| data-processing | full command | 156.6 s | 120.0 s | 36.6 s | 1.31 |
+| data-processing | launch | 64.4 s | 32.6 s | 31.8 s | 1.98 |
+| data-processing | bake | 38.7 s | 8.15 s | 30.6 s | 4.75 |
+
+This CPU container runs the stage a little slower than the H200 container behind the headline numbers.
+
+### Other tokenizers
+
+Each row ran through `compare.py run` against the same base, 3 interleaved repeats per side, on a Modal CPU container
+(16 CPUs); the inputs and batch-digest checks passed on every repeat. `result.json` and the log of each are under
+`competition/results/<row>/`.
+
+| Model | Tokenization gain | Data-processing gain |
+|---|---|---|
+| Inkling 2 Small | 26.01 | 6.40 |
+| Mistral Small 4 | 19.66 | 5.47 |
+| Nemotron 3.5 Lightning | 12.76 | 4.46 |
+| Gemma 4 26B-A4B | 2.80 | 2.09 |
+| Qwen3-4B | 2.14 | 2.02 |
+
+Qwen3's tokenizer has an NFC normalizer and Gemma 4's is not a regex-split byte-level BPE, so both keep
+`encode_batch_fast`; their gain comes from the batched text path alone.
 
 ## How to reproduce
 
@@ -77,10 +118,11 @@ log are under `competition/results/gpt-oss-20b-data-processing-cpu16/`.
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16 --root /tmp/halo-reference
 ```
 
-CPU only (the row pins 16 CPUs and 16 map workers); about 2 minutes from an empty root and HF cache. Run it once in a
-checkout of `base_commit` and once in this branch, each with its own `--root`: both last lines start with
-`REFERENCE_RESULT` and hold the same `batch_digests_sha256`. It installs nothing: the `regex` module the cache uses is
-already in the public image, as a dependency of transformers, and the C encoder compiles with the image's `gcc`.
+CPU only (the row pins 16 CPUs and 16 map workers); about 2 minutes from an empty root and HF cache (104 s in the
+measured job). Run it once in a checkout of `base_commit` and once in this branch, each with its own `--root`: both last
+lines start with `REFERENCE_RESULT` and hold the same `batch_digests_sha256`. It installs nothing: the `regex` module
+the cache uses is already in the public image, as a dependency of transformers, and the C encoder compiles with the
+image's `gcc`.
 
 ## What it builds on
 
@@ -91,20 +133,22 @@ Nothing outside Halo and the libraries its image already holds.
 - Only `mode: text` preparation changes. Chat and VLM bakes keep the per-row path, and refuse a non-default
   `text_batch_size`.
 - The chunk cache applies to a byte-level BPE tokenizer whose pre-tokenizer is one regex `Split` then `ByteLevel`,
-  with no normalizer and no added token holding a space (gpt-oss, and the cl100k form of Llama 3). Any other tokenizer
+  with no normalizer and no added token holding a space (gpt-oss, Inkling 2, Mistral Small 4 and Nemotron 3.5
+  among the reference rows). Any other tokenizer
   keeps `encode_batch_fast`.
 - The cut analysis reads the regex with the standard library's internal parser (`re._parser`); a parser it cannot read
   leaves the tokenizer on `encode_batch_fast`.
-- Each map worker holds its own cache, emptied when it reaches its entry limit.
+- The threads' shared cache takes no entry past its limit (4M entries); each thread then caches in its own table,
+  emptied when it fills. The threaded map scales to about 8 threads on the hosts measured.
 - `text_batch_size: 0` restores the per-row path, filter pass included.
-- The C encoder needs a C compiler on the host and compiles inside the measured stage. It hands Python the first chunk
-  holding each non-ASCII character it has not been taught, and every chunk holding a character this interpreter leaves
-  unassigned. A host without a compiler, or a pattern with a construct its program does not run, keeps the Python
-  cache, with a one-time warning and the same ids.
-- Measured on the gpt-oss row only; the other tokenization rows were not measured.
+- The C encoder needs a C compiler on the host and compiles inside the measured stage. It hands Python every chunk
+  holding a character this interpreter leaves unassigned. A host without a compiler, or a pattern with a construct its
+  program does not run, keeps the Python cache in worker processes, with a one-time warning and the same ids.
+- Measured on Modal containers only: an H200 container for the headline rows, CPU containers for the other rows and
+  the cold runs.
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @masterfl0w, 2026-12-13
