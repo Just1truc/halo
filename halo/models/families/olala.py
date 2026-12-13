@@ -1,9 +1,8 @@
-"""Toolkit patches for OVH AI's Olala (``model_type: olala``), a Mamba-3 hybrid MoE. The remote modeling file falls back
-to a per-expert Python loop for the MoE expert FFN and to a pure-torch Mamba-3 chunk scan when ``scattermoe`` and
-``mamba_ssm`` are absent, which Halo's images are. The loop becomes a grouped-GEMM path on Halo's sync-free histogram,
-the scan is compiled, and the three device-to-host reads the dense forward takes (an expert-count ``bincount``, a
-``cu_seqlens.tolist()``, and two host-built ``cu_seqlens`` tensors) are removed so capture is possible. Set
-``HALO_OLALA_PATCHES=0`` to leave every remote fallback in place. Idempotent."""
+"""Toolkit patches for OVH AI's Olala (``model_type: olala``), a Mamba-3 hybrid MoE: the remote file's per-expert MoE
+loop becomes a grouped-GEMM path on Halo's sync-free histogram, its pure-torch Mamba-3 chunk scan becomes Halo's fused
+Triton kernel where the forward is not recomputed and a compiled fallback otherwise, and the dense forward's three
+device-to-host reads are removed so capture is possible. ``HALO_OLALA_PATCHES=0`` leaves every remote fallback in place.
+Idempotent."""
 
 from __future__ import annotations
 
@@ -18,6 +17,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.env import env_flag, env_int
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.mamba3_mimo import kernel_scan, mamba3_mimo_kernel_enabled, mamba3_mimo_usable
 from halo.model_loading.remote_code import register_remote_class_hook
 
 logger = logging.getLogger(__name__)
@@ -29,8 +29,9 @@ _MOE_FORWARD_PARAMETERS = ("self", "x")
 # Per-expert row cap for the padded batched-GEMM expert path; a batch whose busiest expert exceeds it falls back to
 # F.grouped_mm, whose tiny per-expert groups are far slower but have no padding bound.
 _MAX_PADDED_ROWS = 2048
-# Set once a model's gradient checkpointing is turned on: the padded expert path's batch-dependent shapes cannot
-# survive a recompute (the router shifts a row, so the padded width differs by one), so it falls back to grouped_mm.
+# Set once a model's gradient checkpointing is turned on. Two paths key off it: the padded expert path, whose
+# batch-dependent shapes a recompute would reject (the router shifts a row, so the padded width differs by one), and
+# the Triton scan, which a checkpointed layer runs twice for an adjoint that costs more than the compiled fallback's.
 _CHECKPOINTING = {"on": False}
 
 
@@ -170,13 +171,43 @@ def _patch_packed_cu_seqlens(module: ModuleType) -> None:
     module._packed_doc_cu_seqlens = packed
 
 
+# The scan's tensor arguments, in the order ``_mamba3_mimo_torch`` takes them.
+_SCAN_TENSORS = ("Q", "K", "V", "ADT", "DT", "Trap", "Q_bias", "K_bias", "MIMO_V", "MIMO_Z", "MIMO_Out",
+                 "Angles", "D", "Z")
+
+
+def _scan_impl(fallback, rotate, block):
+    """The wrapper ``mamba3_tilelang`` calls: the fused Triton kernel for a dense training call that is not
+    recomputed, the compiled reference otherwise (``return_state`` for a cache prefill, a shape the kernel's tiling
+    cannot take, a packed multi-segment row, or a gradient-checkpointing run). A checkpointed layer forwards twice, and
+    the kernel's adjoint -- the vectorised scan -- grows its peak tensor with the sequence, so a recomputed forward
+    keeps the compiled fallback's bounded one."""
+    def impl(*, return_state=False, cu_seqlens=None, dtype=None, **kwargs):
+        dense = cu_seqlens is None or cu_seqlens.numel() == 2
+        if (
+            not return_state
+            and dense
+            and not _CHECKPOINTING["on"]
+            and mamba3_mimo_kernel_enabled()
+            and all(key in kwargs for key in _SCAN_TENSORS)
+        ):
+            tensors = {key: kwargs[key] for key in _SCAN_TENSORS}
+            if mamba3_mimo_usable(tensors["Q"], tensors["V"], tensors["ADT"], block):
+                seglen = tensors["Q"].shape[1]
+                return kernel_scan(rotate=rotate, chunk=block, ns=1, seglen=seglen, dtype=dtype, **tensors)
+        return fallback(return_state=return_state, cu_seqlens=cu_seqlens, dtype=dtype, **kwargs)
+
+    return impl
+
+
 def _patch_scan(module: ModuleType) -> None:
-    """Compile the remote pure-torch Mamba-3 scan, which the wrapper runs when ``mamba_ssm``'s chunk kernel is absent.
-    Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse. ``HALO_OLALA_CHUNK`` sets the
-    chunk length the loop steps by: a longer chunk is fewer, larger einsums, trading intra-chunk work for launch count.
-    64 is the fastest here (651 ms at 256 is ~5% better but does not fit memory). A ``cu_seqlens`` that holds a single
-    ``[0, S]`` segment (a dense batch-1 row) is dropped before the call, since reading its bounds back with ``tolist``
-    would be a device sync inside the graph. ``mamba_ssm``'s own kernel, when it imported, is never touched."""
+    """Replace the remote pure-torch Mamba-3 scan with the fused Triton kernel where it can run, and with a compiled
+    fallback otherwise. Its whole-sequence loop is unrolled into one graph, so the per-chunk launches collapse.
+    ``HALO_OLALA_CHUNK`` sets the chunk length the loop steps by and the kernel uses: a longer chunk is fewer, larger
+    einsums, trading intra-chunk work for launch count. 64 is the fastest here (651 ms at 256 is ~5% better but does
+    not fit memory). A ``cu_seqlens`` that holds a single ``[0, S]`` segment (a dense batch-1 row) is dropped before the
+    call, since reading its bounds back with ``tolist`` would be a device sync inside the graph. ``mamba_ssm``'s own
+    kernel, when it imported, is never touched."""
     reference = getattr(module, "_mamba3_mimo_torch", None)
     if getattr(module, "_mamba3_mimo", "missing") is not None or reference is None:
         return
@@ -196,9 +227,9 @@ def _patch_scan(module: ModuleType) -> None:
             return segment(*args, **kwargs)
 
         module._mamba3_mimo_torch_segment = chunked
-    if env_flag("HALO_OLALA_SCAN_COMPILE", True):
-        module._mamba3_mimo = torch.compile(scan, dynamic=False)
-    logger.info(f"Olala: the Mamba-3 chunk scan is compiled at chunk length {block} with no cu_seqlens host read")
+    fallback = torch.compile(scan, dynamic=False) if env_flag("HALO_OLALA_SCAN_COMPILE", True) else scan
+    module._mamba3_mimo = _scan_impl(fallback, module._mamba3_rotate, block)
+    logger.info(f"Olala: the Mamba-3 chunk scan is the fused Triton kernel at chunk length {block}")
 
 
 def _install_checkpointing_watch() -> None:

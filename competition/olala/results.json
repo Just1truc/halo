@@ -1,17 +1,26 @@
 {
   "model": "OVHaiLLM/Olala-v1.0-mini-7A1B",
-  "hardware": "RTX 6000 PRO (NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB)",
+  "hardware": "RTX PRO 6000 (NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB)",
   "benchmark": "competition/olala/bench.py, one optimizer step through Halo model loading on a fixed token batch, median of 5 timed steps after 2 discarded warm-up steps",
   "optimizer": "Halo AdamWBF16",
   "seed": 0,
+  "scan": {
+    "kernel": "halo/kernels/mamba3_mimo.py, the fused Triton Mamba-3 MIMO chunk scan",
+    "call_ms": 1.685,
+    "eager_reference_call_ms": 7.53,
+    "compiled_reference_call_ms": 2.378,
+    "rel_vs_reference_segment": 4.07e-07,
+    "two_consecutive_forwards_rel": 0.0,
+    "backward": "the vectorised scan the remote reference is bit-identical to, compiled (HALO_OLALA_MAMBA3_BWD_COMPILED=0 is the bit-exact eager recompute). Compiling it is what makes the kernel's cheaper forward pay at a 1024-token step."
+  },
   "points": [
-    {"seq": 1024,  "batch": 1, "checkpointing": false, "baseline_ms": 5988.17,  "baseline_tok_s": 171.0, "value_ms": 630.0,  "value_tok_s": 1625.3, "ratio": 9.50, "loss_first": 0.072835},
-    {"seq": 2048,  "batch": 1, "checkpointing": true,  "baseline_ms": 10707.75, "baseline_tok_s": 191.3, "value_ms": 1719.6, "value_tok_s": 1191.0, "ratio": 6.23, "loss_first": 0.03693},
-    {"seq": 4096,  "batch": 1, "checkpointing": true,  "baseline_ms": 18162.83, "baseline_tok_s": 225.5, "value_ms": 2778.81,"value_tok_s": 1474.0, "ratio": 6.54, "loss_first": 0.072835},
-    {"seq": 8192,  "batch": 1, "checkpointing": true,  "baseline_ms": 41185.62, "baseline_tok_s": 198.9, "value_ms": 5303.15,"value_tok_s": 1544.7, "ratio": 7.77},
-    {"seq": 16384, "batch": 1, "checkpointing": true,  "baseline_ms": 121095.89,"baseline_tok_s": 135.3, "value_ms": 14827.16,"value_tok_s": 1105.0, "ratio": 8.17}
+    {"seq": 1024,  "batch": 1, "checkpointing": false, "baseline_ms": 5717.40,  "baseline_tok_s": 179.1, "value_ms": 584.90,   "value_tok_s": 1750.7, "ratio": 9.78, "loss_first": 0.073266},
+    {"seq": 2048,  "batch": 1, "checkpointing": true,  "baseline_ms": 9860.59,  "baseline_tok_s": 207.7, "value_ms": 1500.68,  "value_tok_s": 1364.7, "ratio": 6.57, "loss_first": 0.036963},
+    {"seq": 4096,  "batch": 1, "checkpointing": true,  "baseline_ms": 17281.41, "baseline_tok_s": 237.0, "value_ms": 2420.50,  "value_tok_s": 1692.2, "ratio": 7.14, "loss_first": 0.019103},
+    {"seq": 8192,  "batch": 1, "checkpointing": true,  "baseline_ms": 38639.67, "baseline_tok_s": 212.0, "value_ms": 6747.93,  "value_tok_s": 1214.0, "ratio": 5.73, "loss_first": 0.009992},
+    {"seq": 16384, "batch": 1, "checkpointing": true,  "baseline_ms": 116935.22,"baseline_tok_s": 140.1, "value_ms": 15510.45, "value_tok_s": 1056.3, "ratio": 7.54, "loss_first": 0.005411}
   ],
-  "geometric_mean_ratio_1k_to_16k": 7.53,
+  "geometric_mean_ratio_1k_to_16k": 7.23,
   "not_measured": ["seq 32768 batch 1: out of memory on both sides on a 96 GB card"],
-  "notes": "Loss_first is the first forward's loss on identical weights and token IDs; base and head agree to ~0.4%, inside the reference kit's 1% floor. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is needed at 16k."
+  "notes": "Both sides of every point were measured in one job on one RTX PRO 6000 (96 GB): the base commit with HALO_OLALA_PATCHES=0 runs the remote fallbacks, the submission with HALO_OLALA_PATCHES=1 runs Halo's patches. Loss_first is the first forward's loss on identical weights and token IDs; base and submission agree inside the kit's 1% floor. Only the 1024-token point runs the fused Triton scan: the 2048-16384 points need gradient checkpointing, and a recomputed forward keeps the compiled fallback (see limitations). The base's step time is stable to under 1% at every point; the checkpointed submission's median at 8192 (6748 ms over [7610, 4899, 6748, 6866, 4868]) and 16384 (15510 ms over [17092, 15510, 11425, 15347, 15679]) carries a wide spread that its base does not. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is required at 16k."
 }

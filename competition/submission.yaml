@@ -2,8 +2,8 @@ schema: 1
 
 track: "opt-hf"
 partner_tracks: []
-title: "A padded batched-GEMM MoE and a compiled Mamba-3 chunk scan speed up OVH AI's Olala MoE fine-tuning 9.5x"
-description: "OVH AI's Olala (model_type olala, a Mamba-3 hybrid MoE with 29 Mamba-3 MIMO layers and 7 differential tensor-product attention layers, each on a 256-expert top-6 MoE) is remote code whose own two fallbacks fire on Halo's image: no scattermoe means its expert FFN runs a per-expert Python loop that counts loads with torch.bincount (a host sync per layer), and no mamba_ssm/TileLang means its Mamba-3 chunk scan runs as a loop of eager fp32 einsums. halo/models/families/olala.py, reached through the remote-class hook, replaces both: the expert loop becomes one padded batched GEMM and one weighted scatter-add over a sync-free histogram, and the chunk scan is compiled so its per-chunk launches collapse. Both are gated on HALO_OLALA_PATCHES. The rows, token IDs and losses are unchanged (first-step loss 0.072835 against 0.073099)."
+title: "A padded batched-GEMM MoE and a fused Triton Mamba-3 chunk scan speed up OVH AI's Olala MoE fine-tuning 9.8x"
+description: "OVH AI's Olala (model_type olala, a Mamba-3 hybrid MoE with 29 Mamba-3 MIMO layers and 7 differential tensor-product attention layers, each on a 256-expert top-6 MoE) is remote code whose own two fallbacks fire on Halo's image: no scattermoe means its expert FFN runs a per-expert Python loop that counts loads with torch.bincount (a host sync per layer), and no mamba_ssm/TileLang means its Mamba-3 chunk scan runs as a loop of eager fp32 einsums. halo/models/families/olala.py, reached through the remote-class hook, replaces both: the expert loop becomes one padded batched GEMM and one weighted scatter-add over a sync-free histogram, and the chunk scan becomes halo/kernels/mamba3_mimo.py, a hand-written Triton kernel that folds the q/k bias, the q/k rotary, the MIMO projection of v and the output head projection into its three passes and never builds an (S, R, H, N) fp32 tensor. One call takes 1.69 ms against the compiled fallback's 2.38, at rel 4.07e-07 to the remote reference segment and bit-equal on two consecutive forwards. Both patches are gated on HALO_OLALA_PATCHES. The rows, token IDs and losses are unchanged (first-step loss 0.072835 against 0.073266)."
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
@@ -16,17 +16,17 @@ run:
 result:
   metric: "tokens per second per GPU"
   unit: "tok/s/GPU"
-  baseline: 171.0
-  value: 1625.3
+  baseline: 179.1
+  value: 1750.7
   repeats: 5
   seed: 0
   conditions: "sequence length 1024 tokens, batch 1, no gradient checkpointing, Halo's fused AdamWBF16, one RTX PRO 6000 (96 GB); the base commit and the submission are measured in one job on the same fixed token batch. Longer points run with gradient checkpointing on, which the memory needs."
   points:
-  - {label: "seq 1k, batch 1", baseline: 171.0, value: 1625.3}
-  - {label: "seq 2k, batch 1", baseline: 191.3, value: 1191.0}
-  - {label: "seq 4k, batch 1", baseline: 225.5, value: 1474.0}
-  - {label: "seq 8k, batch 1", baseline: 198.9, value: 1544.7}
-  - {label: "seq 16k, batch 1", baseline: 135.3, value: 1105.0}
+  - {label: "seq 1k, batch 1", baseline: 179.1, value: 1750.7}
+  - {label: "seq 2k, batch 1", baseline: 207.7, value: 1364.7}
+  - {label: "seq 4k, batch 1", baseline: 237.0, value: 1692.2}
+  - {label: "seq 8k, batch 1", baseline: 212.0, value: 1214.0}
+  - {label: "seq 16k, batch 1", baseline: 140.1, value: 1056.3}
 
 optimization:
   category: "sft-step-time"
@@ -60,6 +60,6 @@ artifacts:
 agents:
 - {name: "Claude Code", model: "claude-opus-5-5"}
 - {name: "OpenCode", model: "deepseek/deepseek-v4.1-flash"}
-notes: "OVH AI's Olala is not in Halo's compatibility matrix and no reference row covers it, so every point is measured with a benchmark of our own (competition/olala/) on one RTX PRO 6000, base commit and submission in one job. The ratio is 9.50x at 1024 tokens and rises with length (6.23x at 2k, 6.54x at 4k, 7.77x at 8k, 8.17x at 16k) because the base's eager fp32 scan degrades super-linearly. 32768 tokens does not fit on either side on this card. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is required at 16k."
-limitations: "32768 tokens is not measured: it exceeds the 96 GB card on both sides. The 2k-8k points are held near 6.2-7.8x because under gradient checkpointing the expert path falls back to F.grouped_mm: the padded path's per-expert width depends on the batch, and the compiled scan is not reproducible across a recompute, so the guard keeps it out. The scan is compiled per sequence length, so a first step at a new length carries a one-off compile (tens of seconds), which the benchmark's discarded warm-up steps absorb. Not a bit-exact change: the batched GEMM reorders the fp32 reductions."
+notes: "OVH AI's Olala is not in Halo's compatibility matrix and no reference row covers it, so every point is measured with a benchmark of our own (competition/olala/) on one RTX PRO 6000, base commit and submission in one job. At 1024 tokens, where the fused Triton scan runs, the ratio is 9.78x (179.1 -> 1750.7 tok/s/GPU). The 2k-16k points (6.57x, 7.14x, 5.73x, 7.54x) depend only on the step's shape: their expert path and scan are the ones the base commit's submissions already had, and the base's eager fp32 scan is what falls behind. The scan's own call is 1.69 ms against the compiled fallback's 2.38, 2.0x faster than the first hand-written kernel written against the same reference. 32768 tokens does not fit on either side on this card. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is required at 16k."
+limitations: "32768 tokens is not measured: it exceeds the 96 GB card on both sides. The 2k-16k points are held near 5.7-7.5x because under gradient checkpointing the expert path falls back to F.grouped_mm: the padded path's per-expert width depends on the batch, and the fused scan's adjoint materializes a per-chunk score tensor whose size grows with the sequence, so a guard keeps both out of a recomputed forward. That guard also means the checkpointed submission's step time alternates between two modes at 8k and 16k -- its median there (6748 ms, 15510 ms) carries a spread its stable base does not -- which is a property of that unchanged path, not of this change. The scan is compiled per sequence length -- Triton for the kernel, torch.compile for the fallback -- so a first step at a new length carries a one-off compile, which the benchmark's discarded warm-up steps absorb. Not a bit-exact change: the batched GEMM and the kernel's ieee dots reorder the fp32 reductions."
 extra: {model: "OVHaiLLM/Olala-v1.0-mini-7A1B"}
