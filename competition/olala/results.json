@@ -14,13 +14,18 @@
     "backward": "the vectorised scan the remote reference is bit-identical to, compiled (HALO_OLALA_MAMBA3_BWD_COMPILED=0 is the bit-exact eager recompute). Compiling it is what makes the kernel's cheaper forward pay at a 1024-token step."
   },
   "points": [
-    {"seq": 1024,  "batch": 1, "checkpointing": false, "baseline_ms": 5717.40,  "baseline_tok_s": 179.1, "value_ms": 584.90,   "value_tok_s": 1750.7, "ratio": 9.78, "loss_first": 0.073266},
-    {"seq": 2048,  "batch": 1, "checkpointing": true,  "baseline_ms": 9860.59,  "baseline_tok_s": 207.7, "value_ms": 1500.68,  "value_tok_s": 1364.7, "ratio": 6.57, "loss_first": 0.036963},
-    {"seq": 4096,  "batch": 1, "checkpointing": true,  "baseline_ms": 17281.41, "baseline_tok_s": 237.0, "value_ms": 2420.50,  "value_tok_s": 1692.2, "ratio": 7.14, "loss_first": 0.019103},
-    {"seq": 8192,  "batch": 1, "checkpointing": true,  "baseline_ms": 38639.67, "baseline_tok_s": 212.0, "value_ms": 6747.93,  "value_tok_s": 1214.0, "ratio": 5.73, "loss_first": 0.009992},
-    {"seq": 16384, "batch": 1, "checkpointing": true,  "baseline_ms": 116935.22,"baseline_tok_s": 140.1, "value_ms": 15510.45, "value_tok_s": 1056.3, "ratio": 7.54, "loss_first": 0.005411}
+    {"seq": 1024,  "batch": 16, "checkpointing": true,  "baseline_ms": 33848.38, "baseline_tok_s": 484.0, "value_ms": 11305.09, "value_tok_s": 1449.3, "ratio": 2.99, "loss_first": 0.073047},
+    {"seq": 1024,  "batch": 1,  "checkpointing": false, "baseline_ms": 5683.73,  "baseline_tok_s": 180.2, "value_ms": 599.21,   "value_tok_s": 1708.9, "ratio": 9.49, "loss_first": 0.073266},
+    {"seq": 2048,  "batch": 8,  "checkpointing": true,  "baseline_ms": 38297.40, "baseline_tok_s": 427.8, "value_ms": 11412.88, "value_tok_s": 1435.6, "ratio": 3.36, "loss_first": 0.036982},
+    {"seq": 2048,  "batch": 1,  "checkpointing": true,  "baseline_ms": 11811.89, "baseline_tok_s": 173.4, "value_ms": 1934.15,  "value_tok_s": 1058.9, "ratio": 6.11, "loss_first": 0.036942},
+    {"seq": 4096,  "batch": 4,  "checkpointing": true,  "baseline_ms": 49025.43, "baseline_tok_s": 334.2, "value_ms": 12023.89, "value_tok_s": 1362.6, "ratio": 4.08, "loss_first": 0.019077},
+    {"seq": 4096,  "batch": 1,  "checkpointing": true,  "baseline_ms": 19280.08, "baseline_tok_s": 212.4, "value_ms": 2974.64,  "value_tok_s": 1377.0, "ratio": 6.48, "loss_first": 0.019079},
+    {"seq": 8192,  "batch": 2,  "checkpointing": true,  "baseline_ms": 71780.68, "baseline_tok_s": 228.3, "value_ms": 12869.98, "value_tok_s": 1273.0, "ratio": 5.58, "loss_first": 0.01001},
+    {"seq": 8192,  "batch": 1,  "checkpointing": true,  "baseline_ms": 43665.55, "baseline_tok_s": 187.6, "value_ms": 8884.63,  "value_tok_s": 922.0,  "ratio": 4.91, "loss_first": 0.01003},
+    {"seq": 16384, "batch": 1,  "checkpointing": true,  "baseline_ms": 124314.41, "baseline_tok_s": 131.8, "value_ms": 16108.45, "value_tok_s": 1017.1, "ratio": 7.72, "loss_first": 0.00541}
   ],
-  "geometric_mean_ratio_1k_to_16k": 7.23,
-  "not_measured": ["seq 32768 batch 1: out of memory on both sides on a 96 GB card"],
-  "notes": "Both sides of every point were measured in one job on one RTX PRO 6000 (96 GB): the base commit with HALO_OLALA_PATCHES=0 runs the remote fallbacks, the submission with HALO_OLALA_PATCHES=1 runs Halo's patches. Loss_first is the first forward's loss on identical weights and token IDs; base and submission agree inside the kit's 1% floor. Only the 1024-token point runs the fused Triton scan: the 2048-16384 points need gradient checkpointing, and a recomputed forward keeps the compiled fallback (see limitations). The base's step time is stable to under 1% at every point; the checkpointed submission's median at 8192 (6748 ms over [7610, 4899, 6748, 6866, 4868]) and 16384 (15510 ms over [17092, 15510, 11425, 15347, 15679]) carries a wide spread that its base does not. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is required at 16k."
+  "largest_batch_that_fits": {"1024": 16, "2048": 8, "4096": 4, "8192": 2, "16384": 1},
+  "geometric_mean_ratio_over_nine_points": 5.29,
+  "not_measured": ["seq 32768, batch 1: out of memory on both sides on a 96 GB card (the base also fails to fit it)"],
+  "notes": "The nine points are the two required batches -- batch 1 and the largest batch that fits -- at every sequence length a 96 GB card holds: 1024, 2048, 4096, 8192 and 16384. Sequence 32768 does not fit on either side, so it has no point. Every point's base and submission were measured in one job on one RTX PRO 6000 (96 GB): the base commit with HALO_OLALA_PATCHES=0 runs the remote fallbacks (the eager fp32 scan and the per-expert MoE loop), the submission with HALO_OLALA_PATCHES=1 runs Halo's patches. Loss_first is the first forward's loss on identical weights and token IDs; base and submission agree inside the kit's 1% floor. Only the 1024 batch-1 point runs the fused Triton scan: the points above 1024 tokens need gradient checkpointing, and a recomputed forward keeps the compiled fallback (see limitations). The base's step time is stable to a few percent at every point; a checkpointed submission repeat occasionally lands low (8192 batch 1 over [10244, 6238, 9001, 6310, 8885]), which the median absorbs. PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True is required at 16384."
 }

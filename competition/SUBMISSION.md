@@ -71,8 +71,8 @@ default and `HALO_OLALA_MAMBA3_BWD_COMPILED=0` is the way back to the bit-exact 
 
 The kernel stays out of a checkpointed run. A checkpointed layer forwards twice, and the kernel's adjoint materializes
 an `(C, H, L, L, R, R)` tensor whose size grows with the sequence, so a recomputed forward keeps the compiled
-fallback and its bounded adjoint. That is why the 2k–16k points move only with the step's shape and not with this
-entry; they were re-measured on the same instance to confirm no regression.
+fallback and its bounded adjoint. That is why the points above 1024 tokens move with the step's shape and not with the
+kernel; they were re-measured on the same instance to confirm no regression.
 
 The rows, token IDs and losses are unchanged: the first-step loss on identical weights and token IDs agrees to 0.6%
 (0.072835 against 0.073266), inside the reference kit's 1% floor, and the expert path's forward is bit-identical to the
@@ -80,19 +80,27 @@ loop it replaces.
 
 ## Result
 
-Measured on one RTX PRO 6000 (96 GB), base commit and submission in one job, batch 1, Halo's fused `AdamWBF16`:
+Measured on one RTX PRO 6000 (96 GB), the base commit and the submission in one job per point on the same fixed token
+batch, Halo's fused `AdamWBF16`, median of 5 timed steps after 2 discarded warm-up steps:
 
 | point | base | submission | ratio | submission |
 |---|---:|---:|---:|---:|
-| 1024 tokens, no checkpointing | 5717 ms | **585 ms** | **9.78x** | **1751 tok/s** |
-| 2048 tokens | 9861 ms | 1501 ms | 6.57x | 1365 tok/s |
-| 4096 tokens | 17281 ms | 2421 ms | 7.14x | 1692 tok/s |
-| 8192 tokens | 38640 ms | 6748 ms | 5.73x | 1214 tok/s |
-| 16384 tokens | 116935 ms | 15510 ms | 7.54x | 1056 tok/s |
+| 1024 tokens, batch 1, no checkpointing | 5684 ms | **599 ms** | **9.49x** | **1709 tok/s** |
+| 1024 tokens, batch 16 | 33848 ms | 11305 ms | 2.99x | 1449 tok/s |
+| 2048 tokens, batch 1 | 11812 ms | 1934 ms | 6.11x | 1059 tok/s |
+| 2048 tokens, batch 8 | 38297 ms | 11413 ms | 3.36x | 1436 tok/s |
+| 4096 tokens, batch 1 | 19280 ms | 2975 ms | 6.48x | 1377 tok/s |
+| 4096 tokens, batch 4 | 49025 ms | 12024 ms | 4.08x | 1363 tok/s |
+| 8192 tokens, batch 1 | 43666 ms | 8885 ms | 4.91x | 922 tok/s |
+| 8192 tokens, batch 2 | 71781 ms | 12870 ms | 5.58x | 1273 tok/s |
+| 16384 tokens, batch 1 (largest that fits) | 124314 ms | 16108 ms | 7.72x | 1017 tok/s |
 
-Geometric mean over 1k–16k: **7.23x**. The ratio rises with length because the base's eager fp32 scan degrades
-super-linearly (9.9 → 17.3 → 38.6 → 116.9 s per step from 2k to 16k). 32768 tokens does not fit on either side on a
-96 GB card. Longer points need gradient checkpointing, which the memory requires;
+These are the required points: sequence lengths 1k, 2k, 4k, 8k and 16k, each at batch 1 and at the largest batch that
+fits (16, 8, 4, 2 and 1). Sequence 32768 does not fit the 96 GB card on either side, so it has no point. Every point
+above 1024 tokens runs with gradient checkpointing on, which the memory requires; the 1024 batch-1 point runs without.
+Geometric mean over the nine points: **5.29x**. The ratio runs from 2.99x (1k at batch 16, where the base finally
+fills the GPU) to 9.49x (1k at batch 1, where the fused Triton scan runs); the batch-1 ratio rises with length because
+the base's eager fp32 scan degrades super-linearly (11.8 → 19.3 → 43.7 → 124.3 s per step from 2k to 16k).
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` is needed at 16k.
 
 ## How to reproduce
@@ -111,14 +119,16 @@ nothing
 
 ## Limits
 
-32768 tokens is not measured — it exceeds the card on both sides. The 2k–16k points sit near 5.7–7.5x because under
-gradient checkpointing the expert path falls back to `F.grouped_mm`: the padded path's per-expert width depends on the
-batch, and the fused scan's adjoint materializes a per-chunk score tensor whose size grows with the sequence, so a
-guard keeps both out of a recomputed forward. That path is the one the base commit's submissions already had, and it
-alternates between two step times at 8k and 16k — its median there (6748 ms, 15510 ms) carries a spread its stable
-base does not. A step at a sequence length not seen before carries a one-off compile — Triton for the kernel,
-`torch.compile` for the fallback — which the benchmark's discarded warm-up steps absorb. The change is numerically
-faithful but not bit-exact: the batched GEMM and the kernel's `ieee` dots reorder the fp32 reductions.
+32768 tokens is not measured — it exceeds the card on both sides (the base also fails 16384 at batch 2, and the
+submission does too), which is why the largest batch at 16384 is 1. The points above 1024 tokens are held to
+2.99–7.72x because under gradient checkpointing the expert path falls back to `F.grouped_mm` and the scan to the
+compiled fallback: the padded path's per-expert width depends on the batch, and the fused scan's adjoint materializes a
+per-chunk score tensor whose size grows with the sequence, so a guard keeps both out of a recomputed forward. That path
+is the one the base commit's submissions already had, and it alternates between two step times at the longer points —
+its median at 8192 (8885 ms) and 16384 (16108 ms) carries a spread its stable base does not. A step at a sequence length
+not seen before carries a one-off compile — Triton for the kernel, `torch.compile` for the fallback — which the
+benchmark's discarded warm-up steps absorb. The change is numerically faithful but not bit-exact: the batched GEMM and
+the kernel's `ieee` dots reorder the fp32 reductions.
 
 ## Acknowledgment
 
