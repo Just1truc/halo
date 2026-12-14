@@ -55,10 +55,10 @@ partner:
   url: ""
   video: ""
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on: []
-writeup: ""
+writeup: "https://justinduc-halo-writeup.static.hf.space/olala.html"
 artifacts:
 - "competition/olala/results.json"
 agents:
